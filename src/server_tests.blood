@@ -1,0 +1,177 @@
+/// Ported from noray-go's `server_test.go`, which mirrors the original's `test/e2e`. The server
+/// has no thread of its own here: whoever waits for something turns its event loop.
+namespace noray.server
+
+priv const HOME: u32 = 0x7f00_0001
+
+priv fn started() -> Server
+    needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { Failed, noray.config.Invalid } {
+    let vars: Map<str, str> = Map.new()
+    for name in ["NORAY_SOCKET_HOST", "NORAY_HTTP_HOST"] { vars.insert(name.clone(), "127.0.0.1") }
+    for name in ["NORAY_SOCKET_PORT", "NORAY_HTTP_PORT", "NORAY_UDP_REGISTRAR_PORT"] { vars.insert(name.clone(), "0") }
+    let config = noray.config.from_vars(vars)?
+    config.udp_relay.ports = [0, 0, 0, 0]
+    let s = Server.new(move config, noray.Log.none())?
+    s.start()?
+    s
+}
+
+/// A player: a connection to the command port, and a UDP socket registered with the registrar.
+priv struct Party {
+    tcp: i32
+    inbox: std.bytes.Bytes
+    udp: i32
+    oid: str
+    pid: str
+}
+
+priv fn dial(port: u16) -> i32 needs { std.os.Libc, std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(HOME), port)
+    let fd = std.os.into_raw(std.sys.Net.connect(addr, .None)?)
+    noray.sockets.prepare(fd)?
+    fd
+}
+
+/// How many turns of a millisecond to wait for something.
+priv const TURNS: u64 = 2000
+
+/// The next line from the server, or `""` when none comes.
+priv fn line(mut s: Server, mut p: Party) -> str
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random, noray.sockets.Sys } {
+    let buf: [u8; 1024] = [0; 1024]
+    for _ in 0..TURNS {
+        let end = std.bytes.find_byte(p.inbox.view_of(), 0, p.inbox.len(), '\n')
+        if end < p.inbox.len() {
+            let text = std.text.from_utf8_lossy(p.inbox.view_range(0, end))
+            p.inbox.consume(end + 1)
+            return text
+        }
+        s.turn(1_000_000)
+        if noray.sockets.read(p.tcp, mut buf) is .Bytes(n) { p.inbox.push_bytes(buf[..n]) }
+    }
+    ""
+}
+
+/// The next datagram the player gets, or `""` when none comes.
+priv fn heard(mut s: Server, p: Party) -> str
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random, noray.sockets.Sys } {
+    let buf: [u8; 1500] = [0; 1500]
+    for _ in 0..TURNS {
+        s.turn(1_000_000)
+        if noray.sockets.receive(p.udp, mut buf) is .Some(d) { return std.text.from_utf8_lossy(buf[..d.len]) }
+    }
+    ""
+}
+
+priv fn say(p: Party, text: str) needs { noray.sockets.Sys } { let _ = noray.sockets.write(p.tcp, text) }
+
+priv fn after(text: str, start: str) -> str { if text.starts_with(start) { text[start.len()..].clone() } else { "" } }
+
+priv fn port_in(text: str, start: str) -> u16 { (std.num.parse_u64(after(text, start)) ?? 0).to_u16() }
+
+priv fn joined(mut s: Server) -> Party
+    needs {
+        std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, noray.sockets.Sys
+    } fails { std.sys.IoError, std.os.Errno } {
+    let p = Party {
+        tcp: dial(s.command_port())?,
+        inbox: std.bytes.Bytes.new(),
+        udp: noray.sockets.bind_udp(noray.Addr.of(HOME, 0))?,
+        oid: "",
+        pid: "",
+    }
+    say(p, "register-host\n")
+    p.oid = after(line(mut s, mut p), "set-oid ")
+    p.pid = after(line(mut s, mut p), "set-pid ")
+    assert p.oid.len() == 21 && p.pid.len() == 128
+    assert noray.sockets.send_to(p.udp, p.pid, noray.Addr.of(HOME, s.registrar_port()))
+    assert heard(mut s, p) == "OK"
+    p
+}
+
+priv fn addr_of(p: Party) -> str needs { std.os.Libc } { "127.0.0.1:${noray.sockets.port_of(p.udp)}" }
+
+priv fn leave(p: Party) needs { std.os.Libc } {
+    noray.sockets.close(p.tcp)
+    noray.sockets.close(p.udp)
+}
+
+test "TestConnect" {
+    provide { std.os.Libc, noray.sockets.Sys, std.sys.Host } {
+        let s = started()?
+        let host = joined(mut s)?
+        let client = joined(mut s)?
+        say(client, "connect ${host.oid}\n")
+        assert line(mut s, mut client) == "connect ${addr_of(host)}"
+        assert line(mut s, mut host) == "connect ${addr_of(client)}"
+        say(client, "connect nope\n")
+        assert line(mut s, mut client) == "connect"
+        say(client, "connect?q1 nope\n")
+        assert line(mut s, mut client) == "!q1"
+        leave(host)
+        leave(client)
+        s.stop()
+    }
+}
+
+/// The whole answer to `GET path`.
+priv fn fetch(mut s: Server, path: str) -> str
+    needs {
+        std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, noray.sockets.Sys
+    } fails { std.sys.IoError, std.os.Errno } {
+    let fd = dial(s.metrics_port())?
+    let _ = noray.sockets.write(fd, "GET $path HTTP/1.1\r\nConnection: close\r\n\r\n")
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    let all = std.bytes.Bytes.new()
+    for _ in 0..TURNS {
+        s.turn(1_000_000)
+        match noray.sockets.read(fd, mut buf) {
+            .Bytes(n) => all.push_bytes(buf[..n]),
+            .Later => {}
+            .Closed => break,
+        }
+    }
+    noray.sockets.close(fd)
+    std.text.from_utf8_lossy(all)
+}
+
+test "TestConnectRelay" {
+    provide { std.os.Libc, noray.sockets.Sys, std.sys.Host } {
+        let s = started()?
+        let host = joined(mut s)?
+        let client = joined(mut s)?
+        say(client, "connect-relay ${host.oid}\n")
+        let host_relay = port_in(line(mut s, mut client), "connect-relay ")
+        let client_relay = port_in(line(mut s, mut host), "connect-relay ")
+        assert host_relay != 0 && client_relay != 0 && host_relay != client_relay
+        assert noray.sockets.send_to(client.udp, "Hello from client!", noray.Addr.of(HOME, host_relay))
+        assert heard(mut s, host) == "Hello from client!"
+        assert noray.sockets.send_to(host.udp, "Hello from host!", noray.Addr.of(HOME, client_relay))
+        assert heard(mut s, client) == "Hello from host!"
+
+        let page = fetch(mut s, "/metrics")?
+        for want in ["noray_active_hosts 2", "noray_relay_count 2", "noray_relay_size_count 2", "noray_remote_registrar_success 2"] {
+            assert page.contains("$want\n")
+        }
+        assert fetch(mut s, "/")?.starts_with("HTTP/1.1 404 ")
+        leave(host)
+        leave(client)
+        s.stop()
+    }
+}
+
+test "TestDisconnectRemovesHosts" {
+    provide { std.os.Libc, noray.sockets.Sys, std.sys.Host } {
+        let s = started()?
+        let host = joined(mut s)?
+        noray.sockets.close(host.tcp)
+        for _ in 0..TURNS {
+            if s.hosts.len() == 0 { break }
+            s.turn(1_000_000)
+        }
+        assert s.hosts.len() == 0 && s.metrics.active_hosts == 0
+        noray.sockets.close(host.udp)
+        s.stop()
+    }
+}
