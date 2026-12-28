@@ -1,0 +1,186 @@
+/// The system calls Noray makes on its own sockets. Descriptors here are plain numbers: the tables
+/// that hold them close them.
+namespace noray.sockets
+
+/// C's `sockaddr_in`: port and address in network byte order.
+@repr(C)
+@derive(Copy)
+pub struct Peer {
+    family: u16
+    port: u16
+    ip: u32
+    zero: u64 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Usage {
+    /// User seconds and microseconds, system seconds and microseconds, then fields Noray ignores.
+    words: [i64; 40]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Limit {
+    current: u64
+    most: u64
+}
+
+pub extern service Sys {
+    fn recvfrom(fd: i32, mut buf: [u8], flags: i32, mut from: Peer, mut len: std.os.SockLen) -> i64 fails { std.os.Errno } = "recvfrom";
+    fn sendto(fd: i32, bytes: [u8], flags: i32, to: Peer, len: u32) -> i64 fails { std.os.Errno } = "sendto";
+    fn send(fd: i32, bytes: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn getrusage(who: i32, mut usage: Usage) -> i32 fails { std.os.Errno } = "getrusage";
+    fn getrlimit(resource: i32, mut limit: Limit) -> i32 fails { std.os.Errno } = "getrlimit";
+    fn getpagesize() -> i32 = "getpagesize";
+}
+
+const PEER_SIZE: u32 = 16
+
+/// `AF_INET` as the first two bytes of a `sockaddr`: Darwin puts the length before it.
+const FAMILY: u16 = if std.os.linux() { 2 } else { 0x0210 }
+
+/// Keeps a write to a closed connection from raising `SIGPIPE`.
+const NO_SIGNAL: i32 = if std.os.linux() { 0x4000 } else { 0x80000 }
+
+pub fn Peer.of(a: noray.Addr) -> Peer {
+    Peer { family: FAMILY, port: a.port().swap_bytes(), ip: a.ip().swap_bytes() }
+}
+
+pub fn Peer.addr(p: Peer) -> noray.Addr { noray.Addr.of(p.ip.swap_bytes(), p.port.swap_bytes()) }
+
+/// A received datagram: how long it is, and who sent it.
+@derive(Copy)
+pub struct Datagram {
+    pub len: u64
+    pub from: noray.Addr
+}
+
+/// The next datagram waiting on `fd`, or `.None`. Errors that an earlier send left on the socket
+/// count as nothing received.
+pub fn receive(fd: i32, mut buf: [u8]) -> Option<Datagram> needs { Sys } {
+    let from = Peer { family: 0, port: 0, ip: 0 }
+    let len = std.os.SockLen { len: PEER_SIZE }
+    let n = Sys.recvfrom(fd, mut buf, 0, mut from, mut len) catch { std.os.Errno { code: _ } => return .None }
+    .Some(Datagram { len: n.to_u64(), from: from.addr() })
+}
+
+/// Sends one datagram; `false` if the system refused it.
+pub fn send_to(fd: i32, bytes: [u8], to: noray.Addr) -> bool needs { Sys } {
+    (try Sys.sendto(fd, bytes, 0, Peer.of(to), PEER_SIZE)).is_ok()
+}
+
+/// What one read or write on a connection did.
+pub enum Moved {
+    Bytes(u64)
+    /// Nothing now; the event loop says when to try again.
+    Later
+    Closed
+}
+
+pub fn write(fd: i32, bytes: [u8]) -> Moved needs { Sys } {
+    loop {
+        match try Sys.send(fd, bytes, NO_SIGNAL) {
+            .Ok(n) => return .Bytes(n.to_u64()),
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                return if e.code == std.os.EAGAIN { .Later } else { .Closed }
+            }
+        }
+    }
+}
+
+pub fn read(fd: i32, mut buf: [u8]) -> Moved needs { std.os.Libc } {
+    loop {
+        match try std.os.Libc.read(fd, mut buf) {
+            .Ok(n) => return if n == 0 { .Closed } else { .Bytes(n.to_u64()) },
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                return if e.code == std.os.EAGAIN { .Later } else { .Closed }
+            }
+        }
+    }
+}
+
+pub fn close(fd: i32) needs { std.os.Libc } { let _ = try std.os.close(std.os.from_raw(fd)) }
+
+/// Makes a descriptor non-blocking and private to this process.
+pub fn prepare(fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, std.os.O_NONBLOCK)?
+    let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, 1)?
+}
+
+/// A non-blocking UDP socket on `at`; port 0 picks a free one.
+pub fn bind_udp(at: noray.Addr) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.Libc.socket(std.os.AF_INET, std.os.SOCK_DGRAM, 0)?
+    try {
+        prepare(fd)?
+        let _ = std.os.Libc.bind(fd, std.os.sockaddr_in(at.port().swap_bytes(), at.ip().swap_bytes()), PEER_SIZE)?
+    } catch {
+        std.os.Errno { code } => {
+            close(fd)
+            fail std.os.Errno { code }
+        }
+    }
+    fd
+}
+
+/// The port a socket is bound to, 0 if it isn't.
+pub fn port_of(fd: i32) -> u16 needs { std.os.Libc } {
+    let at = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 128 }
+    if (try std.os.Libc.getsockname(fd, mut at, mut len)).is_err() { return 0 }
+    let at = std.os.sockaddr_decode(at, len.len) catch { std.os.Errno { code: _ } => return 0 }
+    at.port()
+}
+
+/// A new connection, or `.None` when nobody is waiting.
+pub struct Accepted {
+    pub fd: i32
+    pub remote: str
+}
+
+pub fn accept(listener: i32) -> Option<Accepted> needs { std.os.Libc } fails { std.os.Errno } {
+    let peer = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 128 }
+    let fd = std.os.Libc.accept(listener, mut peer, mut len) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN || code == std.os.EINTR || code == std.os.ECONNABORTED { return .None }
+            fail std.os.Errno { code }
+        }
+    }
+    let on = std.os.SockOpt { value: 1 }
+    let _ = try std.os.Libc.setsockopt(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, on, 4)
+    if (try prepare(fd)).is_err() {
+        close(fd)
+        return .None
+    }
+    let remote = match try std.os.sockaddr_decode(peer, len.len) {
+        .Ok(a) => a.text(),
+        .Err(_) => "",
+    }
+    .Some(Accepted { fd, remote: move remote })
+}
+
+test "a datagram arrives with its sender's address" {
+    provide { std.os.Libc, Sys } {
+        let home = 0x7f00_0001u32
+        let a = bind_udp(noray.Addr.of(home, 0))?
+        defer close(a)
+        let b = bind_udp(noray.Addr.of(home, 0))?
+        defer close(b)
+        let buf: [u8; 64] = [0; 64]
+        assert receive(b, mut buf).is_none()
+        assert send_to(a, "hello", noray.Addr.of(home, port_of(b)))
+        assert receive(b, mut buf) is .Some(d) && d.len == 5 && d.from == noray.Addr.of(home, port_of(a))
+        assert std.text.from_utf8_lossy(buf[..5]) == "hello"
+    }
+}
+
+test "a taken port is refused" {
+    provide { std.os.Libc, Sys } {
+        let a = bind_udp(noray.Addr.of(0, 0))?
+        defer close(a)
+        assert (try bind_udp(noray.Addr.of(0, port_of(a)))) is .Err(e) && e.code == std.os.EADDRINUSE
+    }
+}
