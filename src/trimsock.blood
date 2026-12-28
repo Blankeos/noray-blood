@@ -1,0 +1,316 @@
+/// The part of the trimsock line protocol (github.com/foxssake/trimsock, `@foxssake/trimsock-js`
+/// 0.17) that Noray uses: the reader with its conventions, and writing commands.
+///
+/// It differs from the original only on malformed input: every connection has its own reader (the
+/// original shares one between all sockets), and a line that is too long or doesn't parse is
+/// dropped instead of crashing the process.
+namespace noray.trimsock
+
+/// The most bytes a reader holds, like `TrimsockReader.maxSize`.
+pub const MAX_SIZE: u64 = 16384
+
+/// A piece of a command's data, quoted or not.
+pub struct Chunk {
+    pub quoted: bool
+    pub text: str
+}
+
+/// What the marks in a command's name say it is.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// `name`
+    Simple
+    /// `name?id`
+    Request
+    /// `name.id`
+    Success
+    /// `name!id`
+    Failure
+}
+
+@derive(Copy, Eq)
+pub enum Stream {
+    None
+    /// `name|id data`
+    Chunk
+    /// `name|id`
+    End
+}
+
+pub struct Command {
+    pub name: str
+    /// The data with quotes and escapes resolved, `.None` on a raw command.
+    pub text: Option<str>
+    pub chunks: Vec<Chunk>
+    /// The bytes of a raw command.
+    pub raw: Vec<u8>
+    pub kind: Kind = .Simple
+    pub request_id: str = ""
+    pub stream: Stream = .None
+    pub stream_id: str = ""
+}
+
+/// The exchange a command belongs to: its stream, else its request.
+pub fn Command.id(c: Command) -> Option<str> {
+    if c.stream != .None { return .Some(c.stream_id.clone()) }
+    if c.kind != .Simple { return .Some(c.request_id.clone()) }
+    .None
+}
+
+/// Whether this answers or ends an exchange instead of asking for something.
+pub fn Command.is_reply(c: Command) -> bool {
+    c.kind == .Success || c.kind == .Failure || c.stream == .End
+}
+
+/// The positional parameters: the words and quoted chunks that aren't part of a `key=value`.
+/// Empty unless there are two or more items.
+pub fn Command.params(c: Command) -> Vec<str> {
+    let parts: Vec<str> = []
+    for chunk in c.chunks {
+        if chunk.quoted {
+            if !chunk.text.is_empty() { parts.push(chunk.text.clone()) }
+            continue
+        }
+        for word in chunk.text.split(" ") {
+            let eq = word.find("=") ?? word.len()
+            if eq == word.len() {
+                if !word.is_empty() { parts.push(word.clone()) }
+                continue
+            }
+            if eq > 0 { parts.push(word[..eq].clone()) }
+            parts.push("=")
+            if eq + 1 < word.len() { parts.push(word[eq + 1..].clone()) }
+        }
+    }
+    let params: Vec<str> = []
+    let pairs: u64 = 0
+    for i in 0..parts.len() {
+        let after = i > 0
+        let before = i + 1 < parts.len()
+        if (before && parts[i + 1] == "=") || (after && parts[i - 1] == "=") { continue }
+        if parts[i] == "=" && after && before { pairs += 1 } else { params.push(parts[i].clone()) }
+    }
+    if params.len() >= 2 || (params.len() == 1 && pairs > 0) { params } else { [] }
+}
+
+/// A raw command whose header has been read: its bytes come next.
+priv struct Awaited {
+    name: str
+    /// `.None` when the header gave no usable size: the reader then waits until it overflows.
+    size: Option<u64>
+}
+
+/// Splits one connection's bytes into commands. An idle one holds no memory.
+pub struct Reader {
+    priv buf: std.bytes.Bytes
+    priv at: u64
+    priv in_quote: bool
+    priv in_escape: bool
+    priv awaited: Option<Awaited>
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { buf: std.bytes.Bytes.new(), at: 0, in_quote: false, in_escape: false, awaited: .None }
+}
+
+/// Adds received bytes. When they don't fit in `MAX_SIZE`, everything held is dropped and this
+/// answers `false`.
+pub fn Reader.ingest(mut r: Reader, data: [u8]) -> bool {
+    if r.buf.len() + data.len() > MAX_SIZE {
+        r = Reader.new()
+        return false
+    }
+    r.buf.push_bytes(data)
+    true
+}
+
+/// Gives the buffer back when nothing is waiting in it.
+pub fn Reader.rest(mut r: Reader) {
+    if r.buf.len() == 0 && r.awaited.is_none() { r = Reader.new() }
+}
+
+/// The next line, without its newline. A newline inside quotes is part of the line.
+priv fn next_line(mut r: Reader) -> Option<str> {
+    while r.at < r.buf.len() {
+        let c = r.buf.byte(r.at)
+        if r.in_escape {
+            r.in_escape = false
+        } else if c == '\\' {
+            r.in_escape = true
+        } else {
+            if c == '"' { r.in_quote = !r.in_quote }
+            if c == '\n' && !r.in_quote {
+                let line = std.text.from_utf8_lossy(r.buf.view_range(0, r.at))
+                r.buf.consume(r.at + 1)
+                r.at = 0
+                return .Some(line)
+            }
+        }
+        r.at += 1
+    }
+    .None
+}
+
+/// The next complete command, or `.None` when it needs more bytes. Lines that don't parse are
+/// skipped.
+pub fn Reader.next(mut r: Reader) -> Option<Command> {
+    loop {
+        if std.mem.take(mut r.awaited) is .Some(head) {
+            let ready = head.size is .Some(n) && r.buf.len() >= n
+            if !ready {
+                r.awaited = .Some(Awaited { name: head.name.clone(), size: head.size })
+                return .None
+            }
+            let size = head.size ?? 0
+            let raw = r.buf.view_range(0, size).to_vec()
+            // One byte after the data is skipped, whatever it is.
+            r.buf.consume(std.num.min(size + 1, r.buf.len()))
+            r.at = 0
+            r.in_quote = false
+            r.in_escape = false
+            let c = Command { name: head.name.clone(), text: .None, chunks: [], raw: move raw }
+            apply_marks(mut c)
+            return .Some(c)
+        }
+        let .Some(line) = next_line(mut r) else { return .None }
+        let .Some(c) = parse_line(line) else { continue }
+        if line.starts_with("\r") {
+            r.awaited = .Some(Awaited { name: c.name.clone(), size: raw_size(c.text ?? "") })
+            continue
+        }
+        apply_marks(mut c)
+        return .Some(c)
+    }
+}
+
+/// The size in a raw command's header, read like `Number.parseInt`.
+priv fn raw_size(text: str) -> Option<u64> {
+    let .Some(n) = noray.config.parse_int(text) else { return .None }
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+priv struct Quoted {
+    text: str
+    end: u64
+}
+
+/// The quoted text that opens at `at`, or `.None` if it never closes.
+priv fn read_quoted(line: str, at: u64) -> Option<Quoted> {
+    let s: [u8] = line
+    let i = at + 1
+    while i < s.len() {
+        if s[i] == '\\' {
+            i += 2
+            continue
+        }
+        if s[i] == '"' { return .Some(Quoted { text: line[at + 1..i].clone(), end: i + 1 }) }
+        i += 1
+    }
+    .None
+}
+
+/// `CommandParser.parse`: the name ends at the first space, and the rest is quoted and plain chunks.
+priv fn parse_line(line: str) -> Option<Command> {
+    let s: [u8] = line
+    let at: u64 = if s.len() > 0 && s[0] == '\r' { 1 } else { 0 }
+    let name = ""
+    if at < s.len() && s[at] == '"' {
+        let .Some(q) = read_quoted(line, at) else { return .None }
+        name = q.text.clone()
+        at = q.end
+    } else {
+        let from = at
+        while at < s.len() && s[at] != ' ' { at += 1 }
+        name = line[from..at].clone()
+    }
+    at += 1
+    let chunks: Vec<Chunk> = []
+    while at < s.len() && s[at] != '\n' {
+        if s[at] == '"' {
+            let .Some(q) = read_quoted(line, at) else { return .None }
+            chunks.push(Chunk { quoted: true, text: unescape(q.text.clone()) })
+            at = q.end
+            continue
+        }
+        let from = at
+        while at < s.len() && s[at] != '\n' && s[at] != '"' {
+            at += if s[at] == '\\' { 2 } else { 1 }
+        }
+        if at > s.len() { at = s.len() }
+        chunks.push(Chunk { quoted: false, text: unescape(line[from..at].clone()) })
+    }
+    let text = ""
+    for c in chunks { text.push(c.text) }
+    .Some(Command { name: unescape(move name), text: .Some(text), chunks: move chunks, raw: [] })
+}
+
+/// `name` split at the first `mark`, or `.None` if it has none.
+priv fn split_name(name: str, mark: str) -> Option<(str, str)> {
+    let at = name.find(mark) ?? name.len()
+    if at == name.len() { return .None }
+    .Some((name[..at].clone(), name[at + 1..].clone()))
+}
+
+/// Reads the marks in the name: `?`, `.` and `!` make an exchange, `|` a stream.
+priv fn apply_marks(mut c: Command) {
+    let marks: [(str, Kind); 3] = [("?", .Request), (".", .Success), ("!", .Failure)]
+    for m in marks {
+        if split_name(c.name, m.0) is .Some(p) {
+            c.name = p.0.clone()
+            c.request_id = p.1.clone()
+            c.kind = m.1
+            break
+        }
+    }
+    if split_name(c.name, "|") is .Some(p) {
+        c.name = p.0.clone()
+        c.stream_id = p.1.clone()
+        let empty = if c.text is .Some(t) { t.is_empty() } else { c.raw.is_empty() }
+        c.stream = if empty { .End } else { .Chunk }
+    }
+}
+
+priv fn unescape(move text: str) -> str {
+    if !text.contains("\\") { return text }
+    text.replace("\\n", "\n").replace("\\r", "\r").replace("\\\"", "\"")
+}
+
+/// Adds one word of a command: quoted if it has a space, else escaped.
+priv fn push_word(mut out: std.bytes.Bytes, word: str) {
+    let quoted = word.contains(" ")
+    if quoted { out.push_byte('"') }
+    let s: [u8] = word
+    for c in s {
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\n' && !quoted {
+            out.push_str("\\n")
+        } else if c == '\r' && !quoted {
+            out.push_str("\\r")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    if quoted { out.push_byte('"') }
+}
+
+/// Adds `name param\n` to `out`, or `name\n` when `param` is empty.
+pub fn push_command(mut out: std.bytes.Bytes, name: str, params: [str]) {
+    push_word(mut out, name)
+    let end = out.len()
+    for p in params {
+        out.push_byte(' ')
+        push_word(mut out, p)
+        // Trailing space in the data is trimmed, like `trimEnd()` in the original.
+        if !p.trim_end().is_empty() { end = out.len() }
+    }
+    out.truncate(end)
+    out.push_byte('\n')
+}
+
+/// Adds the answer to a request that failed, `!<id>\n`. The original loses the error's text when it
+/// writes this, so it is left out here too.
+pub fn push_failure(mut out: std.bytes.Bytes, id: str) {
+    push_word(mut out, "!$id")
+    out.push_byte('\n')
+}

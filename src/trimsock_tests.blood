@@ -1,0 +1,125 @@
+/// Ported from noray-go's `trimsock_test.go`: a `Test...` title is the name of the Go test it ports.
+namespace noray.trimsock
+
+/// Every command `r` finds as the parts of `input` arrive.
+priv fn all(mut r: Reader, input: [str]) -> Vec<Command> {
+    let out: Vec<Command> = []
+    for part in input {
+        let _ = r.ingest(part)
+        while r.next() is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+priv fn written(name: str, params: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    push_command(mut out, name, params)
+    out.to_str() ?? "not text"
+}
+
+test "TestSimpleCommands" {
+    let r = Reader.new()
+    let c = all(mut r, ["register-host\nconnect abc\nconnect-re", "lay  x y\n"])
+    assert c.len() == 3
+    assert c[0].name == "register-host" && c[0].text == .Some("")
+    assert c[1].name == "connect" && c[1].text == .Some("abc") && c[1].params().is_empty()
+    // Only one separating space goes; params need two or more items.
+    assert c[2].name == "connect-relay" && c[2].text == .Some(" x y")
+    assert c[2].params() == ["x", "y"]
+}
+
+test "TestCRLFIsNotStripped" {
+    let r = Reader.new()
+    assert all(mut r, ["register-host\r\n"])[0].name == "register-host\r"
+}
+
+test "TestQuotesAndEscapes" {
+    let r = Reader.new()
+    let c = all(mut r, ["say \"hello world\" \\\"x\\n\nmulti \"a\nb\"\n"])
+    assert c[0].name == "say" && c[0].text == .Some("hello world \"x\n")
+    // a newline inside quotes
+    assert c[1].text == .Some("a\nb")
+}
+
+test "TestConventions" {
+    let r = Reader.new()
+    let c = all(mut r, ["connect?r1 oid\nconnect.r1 ok\nconnect!r1\ndata|s1 chunk\ndata|s1\nkv a=b c\n"])
+    assert c[0].name == "connect" && c[0].kind == .Request && c[0].request_id == "r1" && c[0].text == .Some("oid")
+    assert c[1].kind == .Success && c[1].name == "connect"
+    assert c[2].kind == .Failure
+    assert c[3].stream == .Chunk && c[3].stream_id == "s1" && c[3].name == "data"
+    assert c[4].stream == .End
+    assert c[5].params() == ["c"]
+    assert c[0].id() == .Some("r1")
+    // simple commands have no id
+    assert c[5].id() == .None
+}
+
+test "TestRawCommand" {
+    let r = Reader.new()
+    let c = all(mut r, ["\rblob 5\nab", "cde\nnext\n"])
+    assert c.len() == 2
+    assert c[0].name == "blob" && c[0].raw == b"abcde" && c[0].text == .None
+    assert c[1].name == "next"
+}
+
+test "TestOverflowResets" {
+    let r = Reader.new()
+    let long: Vec<u8> = Vec.filled(MAX_SIZE + 1, 'x')
+    assert !r.ingest(long)
+    assert all(mut r, ["register-host\n"]).len() == 1
+}
+
+test "TestEscapedQuoteInsideQuotes" {
+    let r = Reader.new()
+    let c = all(mut r, ["a \"x\\\"\nb\"\nok\n"])
+    assert c.len() == 2
+    assert c[0].text == .Some("x\"\nb")
+    assert c[1].name == "ok"
+}
+
+test "TestSerialize" {
+    assert written("set-oid", ["abc"]) == "set-oid abc\n"
+    assert written("connect", ["1.2.3.4:5"]) == "connect 1.2.3.4:5\n"
+    assert written("connect", []) == "connect\n"
+    assert written("x", ["a b", "q\""]) == "x \"a b\" q\\\"\n"
+    assert written("x", [""]) == "x\n"
+    let out = std.bytes.Bytes.new()
+    push_failure(mut out, "r1")
+    assert out.to_str()? == "!r1\n"
+    let two = std.bytes.Bytes.new()
+    two.push_str("a\n")
+    push_command(mut two, "b", ["c"])
+    assert two.to_str()? == "a\nb c\n"
+}
+
+test "a line that never closes its quote is dropped when it overflows" {
+    let r = Reader.new()
+    assert all(mut r, ["say \"hello\nregister-host\n"]).is_empty()
+    let long: Vec<u8> = Vec.filled(MAX_SIZE, 'x')
+    assert !r.ingest(long)
+    assert all(mut r, ["register-host\n"]).len() == 1
+}
+
+test "a raw command without a size waits, and an overflow ends the wait" {
+    let r = Reader.new()
+    assert all(mut r, ["\rblob many\nregister-host\n"]).is_empty()
+    let long: Vec<u8> = Vec.filled(MAX_SIZE, 'x')
+    assert !r.ingest(long)
+    assert all(mut r, ["register-host\n"]).len() == 1
+}
+
+test "any bytes, cut anywhere, never trap the reader" (seed: u64, mut t: std.Tape) {
+    let r = Reader.new()
+    let alphabet: [u8; 16] = [0, '\n', '\r', '"', '\\', ' ', '?', '.', '!', '|', '=', 'a', '5', '-', 0xc3, 0xff]
+    for _ in 0..40u64 {
+        let part: Vec<u8> = []
+        for _ in 0..t.pick(12) { part.push(alphabet[t.pick(16)]) }
+        let _ = r.ingest(part)
+        while r.next() is .Some(c) {
+            let out = std.bytes.Bytes.new()
+            push_command(mut out, c.name, c.params())
+            assert out.len() > 0
+        }
+    }
+}
