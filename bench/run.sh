@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Benchmarks this server against noray-go and the original Node server, in
+# local Docker containers with identical limits and settings. The method and
+# the load generator are noray-go's (docs/adr/0003-benchmark-method.md).
+# Images are built locally and never pushed.
+#
+#   NORAY_NODE_SRC=/path/to/foxssake/noray NORAY_GO_SRC=/path/to/noray-go \
+#     bench/run.sh [all|images|idle|hosts|relay|sweep|limits|report]
+#
+#   IMPLS     which servers, default "node go blood"; "bun" needs NORAY_BUN_SRC
+#   REPEATS   runs of every scenario, default 3; the order rotates
+#   MAX_LOAD  waits for the host's 1-minute load average to drop below this
+#   LOCK      a file to hold during each measurement, for a shared machine
+#   SKIP_BUILD=1  uses the images from last time
+#
+# Results: bench/results/<scenario>.jsonl, summary: bench/results/summary.md
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+WHAT=${1:-all}
+REPEATS=${REPEATS:-3}
+IMPLS=${IMPLS:-"node go blood"}
+NET=noray-bench
+OUT=${OUT:-bench/results}
+mkdir -p "$OUT"
+
+LIMITS=(--cpus=1 --memory=256m --memory-swap=256m --ulimit nofile=65536:65536)
+# Benchmark config (both implementations): a bigger relay range (500 rooms x
+# 6 players need 3000 relays) and bandwidth limits high enough to never
+# interfere. The idle and "limits" scenarios use the defaults instead.
+BENCH_ENV=(
+  -e NORAY_UDP_RELAY_PORTS=46000-50999
+  -e NORAY_UDP_RELAY_MAX_INDIVIDUAL_TRAFFIC=1Gb
+  -e NORAY_UDP_RELAY_MAX_GLOBAL_TRAFFIC=100Gb
+  -e NORAY_UDP_RELAY_MAX_LIFETIME_TRAFFIC=1Pb
+)
+
+build() {
+  if [ -z "${SKIP_BUILD:-}" ]; then
+    docker build --load -q -t noray-loadgen:bench bench/loadgen >/dev/null
+    for impl in $IMPLS; do
+      case $impl in
+        blood) docker build --load -q -t noray-blood:bench . ;;
+        go) docker build --load -q -t noray-go:bench "${NORAY_GO_SRC:?set NORAY_GO_SRC to a noray-go checkout}" ;;
+        node) docker build --load -q -f bench/node/Dockerfile -t noray-node:bench "${NORAY_NODE_SRC:?set NORAY_NODE_SRC to noray 1.5.1}" ;;
+        bun) docker build --load -q -t noray-bun:bench "${NORAY_BUN_SRC:?set NORAY_BUN_SRC to noray 1.5.7}" ;;
+      esac >/dev/null
+    done
+  fi
+  docker network inspect $NET >/dev/null 2>&1 || docker network create $NET >/dev/null
+}
+
+host_load() { uptime | sed 's/.*averages*: *//; s/[, ].*//'; }
+
+# Waits for a quiet machine, takes the lock, and names the turn's servers.
+begin() { # scenario, impl, run
+  while [ -n "${MAX_LOAD:-}" ] && awk "BEGIN { exit !($(host_load) > $MAX_LOAD) }"; do sleep 5; done
+  if [ -n "${LOCK:-}" ]; then
+    until (set -C; echo "noray-bench $$" >"$LOCK") 2>/dev/null; do sleep 5; done
+    HELD=1
+  fi
+  LOAD=$(host_load)
+  echo "== $1 $2 #$3 (load $LOAD)" >&2
+}
+end() {
+  srv_rm
+  if [ -n "${HELD:-}" ]; then rm -f "$LOCK"; HELD=; fi
+}
+trap end EXIT
+
+# The servers in this run's order: each goes first in turn.
+order() { # run
+  local a=($IMPLS) n i; n=${#a[@]}
+  for ((i = 0; i < n; i++)); do echo "${a[(i + $1) % n]}"; done
+}
+
+# Adds the host's load to each result line.
+keep() { sed "s/^{/{\"host_load\":$LOAD,/" >>"$OUT/$1.jsonl"; }
+
+srv_rm() { docker rm -f noray-srv >/dev/null 2>&1 || true; }
+
+srv_start() { # impl, extra docker args...
+  local impl=$1; shift
+  srv_rm
+  docker run -d --name noray-srv --network $NET "${LIMITS[@]}" "$@" noray-$impl:bench >/dev/null
+  wait_ready
+}
+
+wait_ready() {
+  loadgen probe -server noray-srv -timeout 60s >/dev/null
+}
+
+loadgen() {
+  docker run --rm --network $NET --ulimit nofile=1048576:1048576 \
+    -v /var/run/docker.sock:/var/run/docker.sock noray-loadgen:bench "$@"
+}
+
+idle() {
+  for i in $(seq "$REPEATS"); do
+    for impl in $(order $i); do
+      begin "idle/startup" $impl $i
+      srv_rm
+      docker create --name noray-srv --network $NET "${LIMITS[@]}" noray-$impl:bench >/dev/null
+      # probe starts first and polls every 1 ms until the TCP port accepts
+      docker run -d --name noray-probe --network $NET -v /var/run/docker.sock:/var/run/docker.sock \
+        noray-loadgen:bench probe -server noray-srv -container noray-srv -label $impl -scenario startup >/dev/null
+      sleep 1
+      docker start noray-srv >/dev/null
+      docker wait noray-probe >/dev/null
+      docker logs noray-probe 2>/dev/null | keep startup
+      docker rm -f noray-probe >/dev/null
+      loadgen idle -container noray-srv -label $impl -scenario idle-default-config | keep idle
+      end
+    done
+  done
+}
+
+hosts() {
+  for n in ${HOSTS_N:-100 1000 5000 20000}; do
+    for i in $(seq "$REPEATS"); do
+      for impl in $(order $i); do
+        begin "hosts $n" $impl $i
+        srv_start $impl "${BENCH_ENV[@]}"
+        loadgen hosts -server noray-srv -container noray-srv -n $n -label $impl -scenario hosts-$n | keep hosts
+        end
+      done
+    done
+  done
+  for i in $(seq "$REPEATS"); do
+    for impl in $(order $i); do
+      begin "hosts baseline" $impl $i
+      srv_start $impl "${BENCH_ENV[@]}"
+      loadgen hosts -server noray-srv -container noray-srv -n 0 -label $impl -scenario hosts-0 | keep hosts
+      end
+    done
+  done
+}
+
+relay() {
+  for rooms in ${ROOMS:-10 100 500}; do
+    for i in $(seq "$REPEATS"); do
+      for impl in $(order $i); do
+        begin "relay $rooms rooms" $impl $i
+        srv_start $impl "${BENCH_ENV[@]}"
+        loadgen relay -server noray-srv -container noray-srv -rooms $rooms -players 6 -rate 30 \
+          -label $impl -scenario relay-${rooms}x6-30hz | keep relay
+        end
+      done
+    done
+  done
+}
+
+sweep() {
+  for i in $(seq "$REPEATS"); do
+    for impl in $(order $i); do
+      begin "sweep" $impl $i
+      srv_start $impl "${BENCH_ENV[@]}"
+      loadgen relay -server noray-srv -container noray-srv -rooms 50 -players 6 \
+        -sweep ${SWEEP_HZ:-40,80,120,160,200,240,320,400,480,560,640,720,800,960} -max-loss 0.01 \
+        -warmup 2s -window 8s -label $impl -scenario sweep-50x6 | keep sweep
+      end
+    done
+  done
+}
+
+limits() {
+  for i in $(seq "$REPEATS"); do
+    for impl in $(order $i); do
+      begin "default limits" $impl $i
+      srv_start $impl
+      loadgen relay -server noray-srv -container noray-srv -rooms 10 -players 6 -rate 30 -window 10s \
+        -metrics-port 8891 -label $impl -scenario limits-default-10x6-30hz-60-200B | keep limits
+      srv_start $impl
+      loadgen relay -server noray-srv -container noray-srv -rooms 10 -players 6 -rate 30 -window 10s \
+        -min-size 1000 -max-size 1200 -metrics-port 8891 \
+        -label $impl -scenario limits-default-10x6-30hz-1000-1200B | keep limits || true
+      docker logs noray-srv 2>&1 | grep -m1 -E 'Bandwidth limit|AssertionError' >&2 || true
+      end
+    done
+  done
+}
+
+images() {
+  for impl in $IMPLS; do
+    printf '{"mode":"image","impl":"%s","scenario":"image","size_bytes":%s}\n' $impl \
+      "$(docker image inspect noray-$impl:bench --format '{{.Size}}')"
+  done >"$OUT/images.jsonl"
+}
+
+build
+case $WHAT in
+  all) images; idle; hosts; relay; sweep; limits ;;
+  report) ;;
+  *) $WHAT ;;
+esac
+docker run --rm -v "$PWD/$OUT":/r noray-loadgen:bench report $(cd "$OUT" && ls *.jsonl | sed "s#^#/r/#") >"$OUT/summary.md"
+cat "$OUT/summary.md"
