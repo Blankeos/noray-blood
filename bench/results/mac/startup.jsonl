@@ -1,0 +1,15 @@
+{"host_load":21.61,"impl":"go","mode":"probe","ready_unix_ns":1798481146095877260,"scenario":"startup","startup_ms":68.21}
+{"host_load":19.83,"impl":"blood","mode":"probe","ready_unix_ns":1798481156024636841,"scenario":"startup","startup_ms":59.597}
+{"host_load":18.84,"impl":"node","mode":"probe","ready_unix_ns":1798481166075317317,"scenario":"startup","startup_ms":250.645}
+{"host_load":18.60,"impl":"blood","mode":"probe","ready_unix_ns":1798481175983916001,"scenario":"startup","startup_ms":50.929}
+{"host_load":18.26,"impl":"node","mode":"probe","ready_unix_ns":1798481186085606469,"scenario":"startup","startup_ms":240.092}
+{"host_load":18.34,"impl":"go","mode":"probe","ready_unix_ns":1798481195830899747,"scenario":"startup","startup_ms":68.431}
+{"host_load":19.99,"impl":"node","mode":"probe","ready_unix_ns":1798481205911231828,"scenario":"startup","startup_ms":293.671}
+{"host_load":21.40,"impl":"go","mode":"probe","ready_unix_ns":1798481215912096252,"scenario":"startup","startup_ms":60.98}
+{"host_load":20.97,"impl":"blood","mode":"probe","ready_unix_ns":1798481225978573658,"scenario":"startup","startup_ms":85.538}
+{"host_load":20.55,"impl":"go","mode":"probe","ready_unix_ns":1798481235922237668,"scenario":"startup","startup_ms":60.799}
+{"host_load":19.64,"impl":"blood","mode":"probe","ready_unix_ns":1798481245818428924,"scenario":"startup","startup_ms":46.196}
+{"host_load":18.53,"impl":"node","mode":"probe","ready_unix_ns":1798481256121412452,"scenario":"startup","startup_ms":289.649}
+{"host_load":12.79,"impl":"blood","mode":"probe","ready_unix_ns":1798481952734835113,"scenario":"startup","startup_ms":38.271}
+{"host_load":12.44,"impl":"node","mode":"probe","ready_unix_ns":1798481962630516124,"scenario":"startup","startup_ms":256.282}
+{"host_load":11.99,"impl":"go","mode":"probe","ready_unix_ns":1798481972271250157,"scenario":"startup","startup_ms":53.749}

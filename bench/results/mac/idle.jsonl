@@ -1,0 +1,15 @@
+{"host_load":21.61,"cpu_pct":0,"impl":"go","mem_bytes":10600448,"mode":"idle","scenario":"idle-default-config"}
+{"host_load":19.83,"cpu_pct":0,"impl":"blood","mem_bytes":348160,"mode":"idle","scenario":"idle-default-config"}
+{"host_load":18.84,"cpu_pct":0.9863436630966085,"impl":"node","mem_bytes":21229568,"mode":"idle","scenario":"idle-default-config"}
+{"host_load":18.60,"cpu_pct":0,"impl":"blood","mem_bytes":352256,"mode":"idle","scenario":"idle-default-config"}
+{"host_load":18.26,"cpu_pct":0.7574870020776745,"impl":"node","mem_bytes":20942848,"mode":"idle","scenario":"idle-default-config"}
+{"host_load":18.34,"cpu_pct":0,"impl":"go","mem_bytes":10412032,"mode":"idle","scenario":"idle-default-config"}
+{"host_load":19.99,"cpu_pct":0.9500284449385141,"impl":"node","mem_bytes":21323776,"mode":"idle","scenario":"idle-default-config"}
+{"host_load":21.40,"cpu_pct":0,"impl":"go","mem_bytes":10690560,"mode":"idle","scenario":"idle-default-config"}
+{"host_load":20.97,"cpu_pct":0,"impl":"blood","mem_bytes":983040,"mode":"idle","scenario":"idle-default-config"}
+{"host_load":20.55,"cpu_pct":0,"impl":"go","mem_bytes":10555392,"mode":"idle","scenario":"idle-default-config"}
+{"host_load":19.64,"cpu_pct":0,"impl":"blood","mem_bytes":557056,"mode":"idle","scenario":"idle-default-config"}
+{"host_load":18.53,"cpu_pct":0.9823472915545127,"impl":"node","mem_bytes":21303296,"mode":"idle","scenario":"idle-default-config"}
+{"host_load":12.79,"cpu_pct":0,"impl":"blood","mem_bytes":368640,"mode":"idle","scenario":"idle-default-config"}
+{"host_load":12.44,"cpu_pct":0.6174408150065103,"impl":"node","mem_bytes":21504000,"mode":"idle","scenario":"idle-default-config"}
+{"host_load":11.99,"cpu_pct":0,"impl":"go","mem_bytes":10383360,"mode":"idle","scenario":"idle-default-config"}

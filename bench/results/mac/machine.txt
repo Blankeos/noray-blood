@@ -1,0 +1,2 @@
+Mac mini, Apple M6 (12 cores), 16 GB, macOS 27.2, OrbStack 7.3.7 (a Linux VM with 12 CPUs and 8 GB), Docker 29.10.2
+Other work was running on it: 1-minute load 11 to 48, median 21, recorded per result as host_load.
