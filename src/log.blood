@@ -1,0 +1,113 @@
+/// Log lines as JSON, in the shape pino writes them:
+/// `{"level":30,"time":1700000000000,"pid":1,"hostname":"..","name":"noray",..,"msg":".."}`.
+///
+/// Lines collect in a buffer that the event loop writes out before it waits, so a busy turn costs
+/// one system call.
+namespace noray
+
+/// Level numbers are pino's.
+@derive(Copy, Eq)
+pub enum Level {
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+    Fatal
+}
+
+pub fn Level.number(l: Level) -> u32 {
+    match l {
+        .Trace => 10,
+        .Debug => 20,
+        .Info => 30,
+        .Warn => 40,
+        .Error => 50,
+        .Fatal => 60,
+    }
+}
+
+/// The number below which a named level leaves lines out; `silent` leaves out everything.
+priv fn threshold(name: str) -> u32 {
+    match name {
+        "silent" => 1000,
+        "trace" => 10,
+        "debug" => 20,
+        "warn" => 40,
+        "error" => 50,
+        "fatal" => 60,
+        _ => 30,
+    }
+}
+
+/// A field's value: text, or JSON that is ready to go in.
+pub enum Field {
+    Text(str)
+    Json(str)
+}
+
+pub struct Log {
+    priv threshold: u32
+    /// `,"pid":..,"hostname":"..","name":`
+    priv middle: std.bytes.Bytes
+    pub out: std.bytes.Bytes
+}
+
+/// A log for lines at `level` and up.
+pub fn Log.new(level: str, pid: u32, hostname: str) -> Log {
+    let middle = std.bytes.Bytes.new()
+    middle.push_str(",\"pid\":$pid,\"hostname\":")
+    std.json.push_str(mut middle, hostname)
+    middle.push_str(",\"name\":")
+    Log { threshold: threshold(level), middle: move middle, out: std.bytes.Bytes.new() }
+}
+
+/// A log that keeps nothing, for tests.
+pub fn Log.none() -> Log { Log.new("silent", 0, "") }
+
+pub fn Log.keeps(l: Log, level: Level) -> bool { level.number() >= l.threshold }
+
+/// Adds one line from the part of Noray called `name`.
+pub fn Log.line(mut l: Log, level: Level, name: str, fields: [(str, Field)], msg: str) needs { std.sys.Clock } {
+    if !l.keeps(level) { return }
+    l.out.push_str("{\"level\":")
+    l.out.push_u64(level.number().to_u64())
+    l.out.push_str(",\"time\":")
+    l.out.push_i64(std.sys.Clock.wall().ns / 1_000_000)
+    l.out.push_bytes(l.middle.view_of())
+    std.json.push_str(mut l.out, name)
+    for f in fields {
+        l.out.push_byte(',')
+        std.json.push_str(mut l.out, f.0)
+        l.out.push_byte(':')
+        match f.1 {
+            .Text(t) => std.json.push_str(mut l.out, t),
+            .Json(j) => l.out.push_str(j),
+        }
+    }
+    l.out.push_str(",\"msg\":")
+    std.json.push_str(mut l.out, msg)
+    l.out.push_str("}\n")
+}
+
+pub fn Log.info(mut l: Log, name: str, msg: str) needs { std.sys.Clock } { l.line(.Info, name, [], msg) }
+
+test "a line is pino's JSON" {
+    provide { std.sys.Clock.Test } {
+        let l = Log.new("info", 7, "box")
+        l.line(.Warn, "mod:relay", [("err", .Text("a \"b\"")), ("n", .Json("5"))], "Failed\n")
+        l.line(.Debug, "noray", [], "left out")
+        let line = l.out.to_str()?
+        let at = line.find(",\"pid\"")?
+        assert line.starts_with("{\"level\":40,\"time\":")
+        assert line[at..] == ",\"pid\":7,\"hostname\":\"box\",\"name\":\"mod:relay\",\"err\":\"a \\\"b\\\"\",\"n\":5,\"msg\":\"Failed\\n\"}\n"
+    }
+}
+
+test "silent keeps nothing" {
+    provide { std.sys.Clock.Test } {
+        let l = Log.none()
+        l.line(.Fatal, "noray", [], "x")
+        assert l.out.len() == 0
+    }
+}
