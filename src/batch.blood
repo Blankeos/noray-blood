@@ -1,0 +1,235 @@
+/// Many datagrams per system call: `recvmmsg` and `sendmmsg` on Linux, one at a time on macOS.
+///
+/// The kernel wants structures full of addresses. Those can't be of Blood's own buffers, so the
+/// datagrams stay in a block of memory that only the kernel ever touches: here it is just a number,
+/// and what Noray needs to know about them is copied out.
+namespace noray.batch
+
+/// How many datagrams one call can take.
+pub const MOST: u64 = 32
+
+/// C's `struct mmsghdr` on 64-bit Linux.
+@repr(C)
+@derive(Copy)
+priv struct Message {
+    name: u64
+    name_len: u32 = 16
+    pad: u32 = 0
+    parts: u64
+    parts_len: u64 = 1
+    control: u64 = 0
+    control_len: u64 = 0
+    flags: u32 = 0
+    pad2: u32 = 0
+    len: u32 = 0
+    pad3: u32 = 0
+}
+
+/// C's `struct iovec`.
+@repr(C)
+@derive(Copy)
+priv struct Part {
+    base: u64
+    len: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Messages { priv items: [Message; 32] }
+
+@repr(C)
+@derive(Copy)
+pub struct Parts { priv items: [Part; 32] }
+
+@repr(C)
+@derive(Copy)
+pub struct Peers { priv items: [noray.sockets.Peer; 32] }
+
+/// Each datagram's room: the largest there is, and then some so that the first bytes of all of them
+/// don't compete for the same lines of the CPU's cache. Only pages that get used cost memory.
+const ROOM: u64 = 65536 + 2048
+
+/// What is where in the block: the senders, the parts to receive into, the parts to send, the
+/// address to send to, the datagrams.
+const PEERS: u64 = 0
+const IN: u64 = PEERS + MOST * 16
+const OUT: u64 = IN + MOST * 16
+const TARGET: u64 = OUT + MOST * 16
+const DATA: u64 = 4096
+const SIZE: u64 = DATA + MOST * ROOM
+
+/// `PROT_READ | PROT_WRITE`, and `MAP_PRIVATE | MAP_ANONYMOUS`.
+const ACCESS: i32 = 3
+const FRESH: i32 = if std.os.linux() { 0x22 } else { 0x1002 }
+
+/// Datagrams just received, and those of them waiting to be sent on.
+pub struct Batch {
+    /// The block's address.
+    priv at: u64
+    /// How many were received, how long they are, and who sent them.
+    priv got: u64 = 0
+    priv received: Messages
+    priv peers: Peers
+    /// How many of them wait to be sent, and where they are.
+    priv queued: u64 = 0
+    priv out: Parts
+    priv outgoing: Messages
+}
+
+pub fn Batch.new() -> Batch needs { noray.sockets.Sys } fails { std.os.Errno } {
+    let at = noray.sockets.Sys.mmap(0, SIZE, ACCESS, FRESH, -1, 0)?.to_u64()
+    let b = Batch {
+        at,
+        received: Messages { items: [Message { name: at + PEERS, parts: at + IN }; 32] },
+        peers: Peers { items: [noray.sockets.Peer.of(noray.Addr { bits: 0 }); 32] },
+        out: Parts { items: [Part { base: at + DATA, len: 65536 }; 32] },
+        outgoing: Messages { items: [Message { name: at + TARGET, parts: at + OUT }; 32] },
+    }
+    for i in 0..MOST {
+        b.received.items[i].name += i * 16
+        b.received.items[i].parts += i * 16
+        b.outgoing.items[i].parts += i * 16
+        b.out.items[i].base += i * ROOM
+    }
+    let _ = noray.sockets.Sys.copy_parts(at + IN, b.out, MOST * 16)
+    b
+}
+
+pub fn Batch.free(move b: Batch) needs { noray.sockets.Sys } { let _ = try noray.sockets.Sys.munmap(b.at, SIZE) }
+
+/// Takes what waits on `fd`, up to [[MOST]], and answers how many. Fewer than that means nothing is
+/// left. Errors that an earlier send left on the socket don't count.
+pub fn Batch.receive(mut b: Batch, fd: i32) -> u64 needs { noray.sockets.Sys } {
+    b.queued = 0
+    b.got = 0
+    // An error that isn't about the datagrams ends the call, so ask again. Bounded, in case it stays.
+    for _ in 0..TRIES {
+        match try b.fill(fd) {
+            .Ok(n) => {
+                b.got = n
+                let _ = noray.sockets.Sys.copy_peers(mut b.peers, b.at + PEERS, n * 16)
+                break
+            }
+            .Err(e) => if e.code == std.os.EAGAIN { break },
+        }
+    }
+    b.got
+}
+
+const TRIES: u64 = 8
+
+priv fn Batch.fill(mut b: Batch, fd: i32) -> u64 needs { noray.sockets.Sys } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        noray.sockets.Sys.recvmmsg(fd, mut b.received, MOST.to_u32(), 0, 0)?.to_u64()
+    } else {
+        for i in 0..MOST {
+            let len = std.os.SockLen { len: 16 }
+            let n = noray.sockets.Sys.recvfrom_at(fd, b.at + DATA + i * ROOM, 65536, 0, b.at + PEERS + i * 16, mut len) catch {
+                std.os.Errno { code } => {
+                    if i > 0 { return i }
+                    fail std.os.Errno { code }
+                }
+            }
+            b.received.items[i].len = n.to_u32()
+        }
+        MOST
+    }
+}
+
+/// Who sent datagram `i`.
+pub fn Batch.from(b: Batch, i: u64) -> noray.Addr { b.peers.items[i].addr() }
+
+/// How long datagram `i` is.
+pub fn Batch.size(b: Batch, i: u64) -> u64 { b.received.items[i].len.to_u64() }
+
+/// Puts datagram `i` in line to be sent.
+pub fn Batch.put(mut b: Batch, i: u64) {
+    if i >= b.got || b.queued == MOST { return }
+    b.out.items[b.queued] = Part { base: b.at + DATA + i * ROOM, len: b.size(i) }
+    b.queued += 1
+}
+
+/// Sends the datagrams in line to `to`, in order, and empties the line. `sent` hears the size of
+/// each that went out; the answer is how many the system refused.
+pub fn Batch.send(mut b: Batch, fd: i32, to: noray.Addr, sent: u64 -> ()) -> u64 needs { noray.sockets.Sys } {
+    let count = b.queued
+    b.queued = 0
+    let refused: u64 = 0
+    let peer = noray.sockets.Peer.of(to)
+    if std.os.target() is .Linux {
+        if count > 1 {
+            let _ = noray.sockets.Sys.copy_peer(b.at + TARGET, peer, 16)
+            let done: u64 = 0
+            while done < count {
+                // It stops at the first one refused, and says so only if that is the first of all.
+                let left = count - done
+                let _ = noray.sockets.Sys.copy_parts(b.at + OUT, b.out, left * 16)
+                let n = (noray.sockets.Sys.sendmmsg(fd, b.outgoing, left.to_u32(), 0) catch { std.os.Errno { code: _ } => 0 }).to_u64()
+                for i in 0..n { sent(b.out.items[i].len) }
+                let past = if n == 0 { 1 } else { n }
+                if n == 0 { refused += 1 }
+                done += past
+                for i in 0..count - done { b.out.items[i] = b.out.items[i + past] }
+            }
+            return refused
+        }
+    }
+    for i in 0..count {
+        let p = b.out.items[i]
+        if (try noray.sockets.Sys.sendto_at(fd, p.base, p.len, 0, peer, 16)).is_ok() { sent(p.len) } else { refused += 1 }
+    }
+    refused
+}
+
+test "a batch arrives and goes on in order" {
+    provide { std.os.Libc, noray.sockets.Sys, std.sys.Clock.Live } {
+        let home = 0x7f00_0001u32
+        let a = noray.sockets.bind_udp(noray.Addr.of(home, 0))?
+        defer noray.sockets.close(a)
+        let b = noray.sockets.bind_udp(noray.Addr.of(home, 0))?
+        defer noray.sockets.close(b)
+        let c = noray.sockets.bind_udp(noray.Addr.of(home, 0))?
+        defer noray.sockets.close(c)
+        let batch = Batch.new()?
+        assert batch.receive(b) == 0
+        let big: Vec<u8> = Vec.filled(1400, 9)
+        for i in 0..40u64 { assert noray.sockets.send_to(a, big[..i * 10], noray.Addr.of(home, noray.sockets.port_of(b))) }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        let sizes: Vec<u64> = []
+        for want in [MOST, 40 - MOST, 0] {
+            assert batch.receive(b) == want
+            for i in 0..want {
+                assert batch.from(i) == noray.Addr.of(home, noray.sockets.port_of(a))
+                // one is left out
+                if batch.size(i) != 50 { batch.put(i) }
+            }
+            assert batch.send(b, noray.Addr.of(home, noray.sockets.port_of(c))) { n => sizes.push(n) } == 0
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        let buf: [u8; 2048] = [0; 2048]
+        for i in 0..40u64 {
+            if i == 5 { continue }
+            assert noray.sockets.receive(c, mut buf) is .Some(d) && d.len == i * 10
+        }
+        assert sizes.len() == 39 && noray.sockets.receive(c, mut buf).is_none()
+        batch.free()
+    }
+}
+
+test "a refused datagram doesn't hold up the rest" {
+    provide { std.os.Libc, noray.sockets.Sys, std.sys.Clock.Live } {
+        let home = 0x7f00_0001u32
+        let a = noray.sockets.bind_udp(noray.Addr.of(home, 0))?
+        defer noray.sockets.close(a)
+        let batch = Batch.new()?
+        for _ in 0..3 { assert noray.sockets.send_to(a, "x", noray.Addr.of(home, noray.sockets.port_of(a))) }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        assert batch.receive(a) == 3
+        for i in 0..3u64 { batch.put(i) }
+        let sent: u64 = 0
+        // a socket must ask before it may broadcast
+        assert batch.send(a, noray.Addr.of(0xffff_ffff, 9)) { _ => sent += 1 } == 3
+        assert sent == 0
+        batch.free()
+    }
+}

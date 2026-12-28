@@ -26,14 +26,41 @@ pub struct Limit {
     most: u64
 }
 
-pub extern service Sys {
+/// Shareable: the relay threads use it all at once.
+pub shareable extern service Sys {
     fn recvfrom(fd: i32, mut buf: [u8], flags: i32, mut from: Peer, mut len: std.os.SockLen) -> i64 fails { std.os.Errno } = "recvfrom";
     fn sendto(fd: i32, bytes: [u8], flags: i32, to: Peer, len: u32) -> i64 fails { std.os.Errno } = "sendto";
+    // These work on a block of memory by its address, see [[noray.batch]]. `recvmmsg` and `sendmmsg`
+    // only exist on Linux.
+    fn mmap(at: u64, len: u64, access: i32, flags: i32, fd: i32, offset: i64) -> i64 fails { std.os.Errno } = "mmap";
+    fn munmap(at: u64, len: u64) -> i32 fails { std.os.Errno } = "munmap";
+    fn recvfrom_at(fd: i32, to: u64, len: u64, flags: i32, from: u64, mut from_len: std.os.SockLen) -> i64 fails { std.os.Errno } = "recvfrom";
+    fn sendto_at(fd: i32, bytes: u64, len: u64, flags: i32, to: Peer, to_len: u32) -> i64 fails { std.os.Errno } = "sendto";
+    fn recvmmsg(fd: i32, mut messages: noray.batch.Messages, count: u32, flags: i32, timeout: u64) -> i32 fails { std.os.Errno } = "recvmmsg";
+    fn sendmmsg(fd: i32, messages: noray.batch.Messages, count: u32, flags: i32) -> i32 fails { std.os.Errno } = "sendmmsg";
+    fn copy_peers(mut to: noray.batch.Peers, from: u64, len: u64) -> u64 = "memcpy";
+    fn copy_peer(to: u64, from: Peer, len: u64) -> u64 = "memcpy";
+    fn copy_parts(to: u64, from: noray.batch.Parts, len: u64) -> u64 = "memcpy";
     fn send(fd: i32, bytes: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn clock_gettime(clock: i32, mut now: std.os.Timespec) -> i32 fails { std.os.Errno } = "clock_gettime";
     fn getrusage(who: i32, mut usage: Usage) -> i32 fails { std.os.Errno } = "getrusage";
     fn getrlimit(resource: i32, mut limit: Limit) -> i32 fails { std.os.Errno } = "getrlimit";
     fn getpagesize() -> i32 = "getpagesize";
 }
+
+priv fn clock(which: i32) -> i64 needs { Sys } {
+    let t = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = try Sys.clock_gettime(which, mut t)
+    t.sec * 1_000_000_000 + t.nsec
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds: the relays' clock. `std.sys.Clock` can't be used on a thread.
+pub fn now() -> i64 needs { Sys } { clock(if std.os.linux() { 1 } else { 6 }) }
+
+/// Milliseconds since 1970.
+pub fn wall_ms() -> i64 needs { Sys } { clock(0) / 1_000_000 }
 
 const PEER_SIZE: u32 = 16
 
