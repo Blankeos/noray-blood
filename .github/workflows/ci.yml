@@ -33,6 +33,9 @@ jobs:
       - run: blood test
       - run: make robustness
       - run: make stress
+        timeout-minutes: 5
+      - run: make fuzz
+        timeout-minutes: 5
 
   image:
     strategy:

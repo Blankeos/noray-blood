@@ -1,7 +1,7 @@
 # noray-blood
 BIN = build/noray
 
-.PHONY: build test conformance robustness stress soak docker bench clean
+.PHONY: build test conformance robustness stress fuzz soak docker bench clean
 
 build: ## build/noray for this machine
 	mkdir -p build
@@ -18,7 +18,10 @@ robustness: build ## the same suite with the inputs that crash the original
 	NORAY_ROBUSTNESS=1 ./conformance.sh $(BIN)
 
 stress: build ## hostile and broken clients
-	NORAY_BIN=$(CURDIR)/$(BIN) node --test --test-reporter=spec stress/stress.test.mjs
+	NORAY_BIN=$(CURDIR)/$(BIN) node --test --test-force-exit --test-reporter=spec stress/stress.test.mjs
+
+fuzz: build ## odd lines, requests and datagrams for 20 seconds
+	NORAY_BIN=$(CURDIR)/$(BIN) node stress/fuzz.mjs 20
 
 soak: build ## a few minutes of short games, watching memory (Linux)
 	NORAY_BIN=$(CURDIR)/$(BIN) node stress/soak.mjs 4
