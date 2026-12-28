@@ -1,0 +1,87 @@
+/// Just enough HTTP/1.1 to serve `/metrics`.
+namespace noray.http
+
+/// The most bytes a request's head may take.
+pub const MAX_HEAD: u64 = 16384
+
+pub struct Request {
+    pub target: str
+    /// Whether it asks for the answer's head only.
+    pub head_only: bool
+    pub keep_alive: bool
+    /// Bytes of the head, with its blank line, and of the body after it.
+    pub head: u64
+    pub body: u64
+}
+
+pub enum Parsed {
+    /// The head isn't all there yet.
+    More
+    Bad
+    Request(Request)
+}
+
+/// Reads the head of the first request in `buf`.
+pub fn parse(buf: [u8]) -> Parsed {
+    let end = std.bytes.find(buf, 0, buf.len(), "\r\n\r\n")
+    if end == buf.len() { return if buf.len() >= MAX_HEAD { .Bad } else { .More } }
+    if end > MAX_HEAD { return .Bad }
+    let head = std.text.from_utf8_lossy(buf[..end])
+    let lines = head.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || words[0].is_empty() || !words[2].starts_with("HTTP/1.") { return .Bad }
+    let r = Request {
+        target: words[1].clone(),
+        head_only: words[0] == "HEAD",
+        keep_alive: words[2] != "HTTP/1.0",
+        head: end + 4,
+        body: 0,
+    }
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") ?? 0
+        if colon == 0 { return .Bad }
+        let name = lines[i][..colon].lower()
+        let value = lines[i][colon + 1..].trim()
+        if name == "content-length" {
+            r.body = std.num.parse_u64(value) catch { _ => return .Bad }
+        } else if name == "transfer-encoding" {
+            // A body of unknown length: answer, then close.
+            r.keep_alive = false
+        } else if name == "connection" {
+            let value = value.lower()
+            if value.contains("close") { r.keep_alive = false }
+            if value.contains("keep-alive") && words[2] == "HTTP/1.0" { r.keep_alive = true }
+        }
+    }
+    // A large body isn't worth reading either.
+    if r.body > 65536 { r.keep_alive = false }
+    .Request(move r)
+}
+
+/// Adds an answer to `out`.
+pub fn respond(mut out: std.bytes.Bytes, status: str, kind: str, body: [u8], head_only: bool, keep_alive: bool) {
+    out.push_str("HTTP/1.1 $status\r\n")
+    if !kind.is_empty() { out.push_str("Content-Type: $kind\r\n") }
+    out.push_str("Content-Length: ${body.len()}\r\n")
+    if !keep_alive { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+    if !head_only { out.push_bytes(body) }
+}
+
+test "requests are read as they come in" {
+    assert parse("GET /metrics HTTP/1.1\r\nHost: x\r\n") is .More
+    assert parse("GET /metrics HTTP/1.1\r\nHost: x\r\n\r\nrest") is .Request(r)
+        && r.target == "/metrics" && r.keep_alive && !r.head_only && r.head == 34 && r.body == 0
+    assert parse("HEAD / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n") is .Request(r) && r.head_only && r.keep_alive
+    assert parse("POST / HTTP/1.1\r\nContent-Length: 12\r\nConnection: close\r\n\r\n") is .Request(r)
+        && r.body == 12 && !r.keep_alive
+}
+
+test "nonsense is refused" {
+    for bad in ["\r\n\r\n", "GET\r\n\r\n", "GET / HTTP/2\r\n\r\n", "GET / HTTP/1.1\r\nno colon\r\n\r\n",
+        "GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n"] {
+        assert parse(bad) is .Bad
+    }
+    let long: Vec<u8> = Vec.filled(MAX_HEAD, 'a')
+    assert parse(long) is .Bad
+}
