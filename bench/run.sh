@@ -23,6 +23,7 @@ IMPLS=${IMPLS:-"node go blood"}
 NET=noray-bench
 OUT=${OUT:-bench/results}
 mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
 
 LIMITS=(--cpus=1 --memory=256m --memory-swap=256m --ulimit nofile=65536:65536)
 # Benchmark config (both implementations): a bigger relay range (500 rooms x
@@ -193,5 +194,5 @@ case $WHAT in
   report) ;;
   *) $WHAT ;;
 esac
-docker run --rm -v "$PWD/$OUT":/r noray-loadgen:bench report $(cd "$OUT" && ls *.jsonl | sed "s#^#/r/#") >"$OUT/summary.md"
+docker run --rm -v "$OUT":/r noray-loadgen:bench report $(cd "$OUT" && ls *.jsonl | sed "s#^#/r/#") >"$OUT/summary.md"
 cat "$OUT/summary.md"

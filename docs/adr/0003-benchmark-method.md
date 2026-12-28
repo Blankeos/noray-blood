@@ -1,0 +1,21 @@
+# 0003: Benchmark method
+
+Status: accepted (2026-12-29)
+
+The method and the load generator are [noray-go's](https://github.com/Blankeos/noray-go/blob/main/docs/adr/0003-benchmark-method.md), so that the servers are compared the way it compared itself. No number is taken from its published results: every server was measured again, on the same machine, taking turns.
+
+- **Servers.** The last Node version of the original (1.5.1, `4518728`, on `node:22-alpine`), the original as it is today (1.5.7, `1edf616`, which moved to Bun), noray-go (`main`), and this one. Each builds from its own source; the Node image uses `bench/node/Dockerfile`, because the Dockerfile of that version no longer builds.
+- **Limits.** Local containers with `--cpus=1 --memory=256m --ulimit nofile=65536`, one at a time, a fresh one for every run, on a network of their own.
+- **Load.** `bench/loadgen` (Go) in another container without limits speaks the real protocol: `register-host`, the pid to the registrar until `OK`, `connect-relay` per client. A room is 1 host and 5 clients; every client sends to the host's relay port and the host to every client's, 60-200 random bytes, so a room at 30 Hz is 300 packets/s.
+- **Latency** is one-way through the server, from a timestamp in the packet and one process's clock. It includes two Docker bridge hops and the load generator's own scheduling, so it is an upper bound. **Loss** counts packets that were sent in the window and never arrived.
+- **CPU** is the container's cgroup time over the window (100% is one core), and **memory** the median of 1-second samples of `usage - inactive_file`, which is what `docker stats` shows.
+- **Settings.** Relay scenarios raise the bandwidth limits so that they never interfere, and use ports 46000-50999. Idle, startup and "limits" use the defaults.
+- **Startup** is from the container's `StartedAt` to the first accepted connection, polled every millisecond, so it includes Docker's own work.
+- **Capacity**: 50 rooms, the rate raised step by step with 8-second windows; the result is the highest step with at most 1% loss.
+- **Repeats.** The servers take turns within a run and a different one goes first each time. Tables show medians with the lowest and highest run.
+
+## Reading the numbers
+
+- Docker on a Mac is a Linux virtual machine. The numbers compare the servers with each other; they don't predict what a Linux server with its own network card does.
+- The host's load is recorded with every result as `host_load`, because this machine also had other work.
+- More than 90% of a relayed packet's cost is the kernel's, for every server here that keeps up. The bridge and its packet filter are a good part of that.
