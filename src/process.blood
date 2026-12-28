@@ -1,0 +1,50 @@
+/// What the system says about this process, for the metrics.
+namespace noray.process
+
+/// The two numbers at the front of `/proc/self/statm`: total and resident pages.
+priv fn pages(statm: str) -> Option<(f64, f64)> {
+    let words = statm.split(" ")
+    if words.len() < 2 { return .None }
+    let total = std.num.parse_u64(words[0]) catch { _ => return .None }
+    let resident = std.num.parse_u64(words[1]) catch { _ => return .None }
+    .Some((total.to_f64(), resident.to_f64()))
+}
+
+/// How many descriptors are open: Linux 6.2 and later say so in the folder's size, and older ones
+/// need it listed.
+priv fn open_fds() -> Option<f64> needs { std.sys.Fs } {
+    let folder = "/proc/self/fd"
+    let size = match try std.sys.Fs.stat(folder) {
+        .Ok(st) => st.len,
+        .Err(_) => return .None,
+    }
+    if size > 0 { return .Some(size.to_f64()) }
+    let all = std.sys.Fs.list(folder) catch { _ => return .None }
+    .Some(all.len().to_f64())
+}
+
+/// The process as it is now. `start` is when it started, in seconds since 1970.
+pub fn read(start: f64) -> noray.metrics.Process needs { std.sys.Fs, noray.sockets.Sys } {
+    let u = noray.sockets.Usage { words: [0; 40] }
+    let _ = try noray.sockets.Sys.getrusage(0, mut u)
+    let p = noray.metrics.Process {
+        user_seconds: u.words[0].to_f64() + u.words[1].to_f64() / 1.0e6,
+        system_seconds: u.words[2].to_f64() + u.words[3].to_f64() / 1.0e6,
+        start_time: start.floor(),
+    }
+    let statm = std.sys.Fs.read_text("/proc/self/statm") catch { _ => return p }
+    if pages(statm) is .Some(n) {
+        let size = noray.sockets.Sys.getpagesize().to_f64()
+        p.virtual_bytes = .Some(n.0 * size)
+        p.resident_bytes = .Some(n.1 * size)
+    }
+    p.open_fds = open_fds()
+    let limit = noray.sockets.Limit { current: 0, most: 0 }
+    if (try noray.sockets.Sys.getrlimit(7, mut limit)).is_ok() { p.max_fds = .Some(limit.current.to_f64()) }
+    p
+}
+
+test "statm gives total and resident pages" {
+    assert pages("1234 56 7 8 0 9 0\n") == .Some((1234.0, 56.0))
+    assert pages("") == .None
+}
