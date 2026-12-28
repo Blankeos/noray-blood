@@ -1,6 +1,48 @@
+/// Noray: connection orchestrator and UDP relay for online multiplayer games.
 namespace noray
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out("hello\n") ?? ()
+/// Runs the server until it is told to stop with `SIGINT` or `SIGTERM`.
+fn main() -> u8 needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+    std.sys.Random, std.sys.Signals
+} {
+    let vars = noray.config.load_vars()
+    let log = Log.new(noray.config.log_level(vars), std.sys.Process.pid(), std.sys.Env.hostname() ?? "")
+    provide { std.os.Libc, noray.sockets.Sys } {
+        let config = noray.config.from_vars(vars) catch {
+            noray.config.Invalid { why } => return quit(mut log, "Invalid configuration", why)
+        }
+        log.line(.Info, "noray", [("config", .Json(std.json.encode(config)))], "Loaded application config")
+        let s = noray.server.Server.new(move config, move log) catch {
+            noray.server.Failed { why } => {
+                let log = Log.new("info", std.sys.Process.pid(), std.sys.Env.hostname() ?? "")
+                return quit(mut log, "Failed to start", why)
+            }
+        }
+        s.start() catch { noray.server.Failed { why } => return quit(mut s.log, "Failed to start", why) }
+        serve(mut s) catch { e => return quit(mut s.log, "Failed to watch for signals", e.kind.message()) }
+        s.stop()
+    }
     0
+}
+
+/// Turns the event loop until a signal to stop comes in.
+priv fn serve(mut s: noray.server.Server) needs {
+    std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Signals, noray.sockets.Sys
+} fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { s.watch_signals(fd.raw_fd())? }
+    s.flush_log()
+    while !s.signalled || std.sys.Signals.try_recv(signals)?.is_none() {
+        s.signalled = false
+        s.turn(1_000_000_000_000)
+    }
+}
+
+/// Logs why Noray can't run, and answers the exit code for that.
+priv fn quit(mut log: Log, msg: str, why: str) -> u8 needs { std.os.Libc, std.sys.Clock } {
+    log.line(.Fatal, "noray", [("err", .Text(why.clone()))], msg)
+    let _ = try std.os.Libc.write(1, log.out.view_of())
+    1
 }
