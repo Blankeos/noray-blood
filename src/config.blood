@@ -133,3 +133,26 @@ pub fn load_vars() -> Map<str, str> needs { std.sys.Env, std.sys.Fs } {
     }
     vars
 }
+
+/// The settings as JSON for the log. Whole numbers have no `.0`, like in the original's log.
+pub fn Config.json(c: Config) -> str {
+    let text = std.json.encode(c)
+    let s: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    let i: u64 = 0
+    while i < s.len() {
+        if quoted && s[i] == '\\' {
+            out.push_byte(s[i])
+            i += 1
+        } else if s[i] == '"' {
+            quoted = !quoted
+        } else if !quoted && s[i] == '.' && s[i + 1] == '0' && (s[i + 2] == ',' || s[i + 2] == '}') {
+            i += 2
+            continue
+        }
+        out.push_byte(s[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}

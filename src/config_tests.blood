@@ -68,3 +68,13 @@ test "the process's variables win over .env" {
         assert !vars.contains("HOME")
     }
 }
+
+test "the log's settings are written like JavaScript writes them" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("NORAY_OID_CHARSET", "a.0,\"\\")
+    let json = from_vars(vars)?.json()
+    assert json.contains("\"charset\":\"a.0,\\\"\\\\\"},")
+    assert json.contains("\"timeout\":30,\"cleanupInterval\":30,")
+    assert json.contains("\"trafficInterval\":0.1,")
+    assert json.contains("\"waitForPeer\":false},")
+}

@@ -12,7 +12,7 @@ fn main() -> u8 needs {
         let config = noray.config.from_vars(vars) catch {
             noray.config.Invalid { why } => return quit(mut log, "Invalid configuration", why)
         }
-        log.line(.Info, "noray", [("config", .Json(std.json.encode(config)))], "Loaded application config")
+        log.line(.Info, "noray", [("config", .Json(config.json()))], "Loaded application config")
         let s = noray.server.Server.new(move config, move log) catch {
             noray.server.Failed { why } => {
                 let log = Log.new("info", std.sys.Process.pid(), std.sys.Env.hostname() ?? "")
