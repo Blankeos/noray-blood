@@ -1,0 +1,6 @@
+7.0.0-1020-azure
+28.0.4
+CPU(s):                                  4
+Model name:                              INTEL(R) XEON(R) PLATINUM 8573C
+CPU(s) scaling MHz:                      135%
+Mem:            15Gi       953Mi        14Gi        45Mi       788Mi        14Gi

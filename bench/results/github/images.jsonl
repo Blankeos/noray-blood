@@ -1,0 +1,4 @@
+{"mode":"image","impl":"node","scenario":"image","size_bytes":256438489}
+{"mode":"image","impl":"bun","scenario":"image","size_bytes":321821689}
+{"mode":"image","impl":"go","scenario":"image","size_bytes":6582434}
+{"mode":"image","impl":"blood","scenario":"image","size_bytes":926952}

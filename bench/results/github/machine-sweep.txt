@@ -1,0 +1,5 @@
+7.0.0-1020-azure
+28.0.4
+CPU(s):                                  4
+Model name:                              AMD EPYC 9V45 96-Core Processor
+Mem:            15Gi       943Mi        14Gi        44Mi       792Mi        14Gi
