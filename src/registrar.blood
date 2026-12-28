@@ -1,0 +1,34 @@
+/// The UDP remote registrar. A datagram that holds a private id registers its sender's address as
+/// that host's public address. The answer is `OK`, also when the host already had one, so clients
+/// can repeat the request until they hear back.
+namespace noray.registrar
+
+const NAME: str = "UDPRemoteRegistrar"
+
+/// The original's answer to a private id nobody has.
+pub const UNKNOWN: str = "Unknown host pid!"
+
+/// Handles one request that arrived on `fd`, and answers it.
+pub fn handle(mut hosts: noray.hosts.Hosts, mut m: noray.metrics.Metrics, mut log: noray.Log, fd: i32, msg: [u8], from: noray.Addr)
+    needs { std.sys.Clock, noray.sockets.Sys } {
+    let pid = std.text.from_utf8_lossy(msg)
+    if log.keeps(.Debug) {
+        log.line(.Debug, NAME, [("pid", .Text(pid.clone())), ("rinfo", .Text(from.text()))], "Received UDP relay request")
+    }
+    let known = match hosts.register_addr(pid, from) {
+        .First => {
+            m.registrar_success += 1
+            true
+        }
+        .Repeat => {
+            m.registrar_repeat += 1
+            true
+        }
+        .Unknown => {
+            m.registrar_fail += 1
+            false
+        }
+    }
+    let sent = noray.sockets.send_to(fd, if known { "OK" } else { UNKNOWN }, from)
+    if known && !sent { m.registrar_fail += 1 }
+}

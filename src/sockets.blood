@@ -163,7 +163,7 @@ pub fn accept(listener: i32) -> Option<Accepted> needs { std.os.Libc } fails { s
 }
 
 test "a datagram arrives with its sender's address" {
-    provide { std.os.Libc, Sys } {
+    provide { std.os.Libc, Sys, std.sys.Clock.Live } {
         let home = 0x7f00_0001u32
         let a = bind_udp(noray.Addr.of(home, 0))?
         defer close(a)
@@ -172,7 +172,13 @@ test "a datagram arrives with its sender's address" {
         let buf: [u8; 64] = [0; 64]
         assert receive(b, mut buf).is_none()
         assert send_to(a, "hello", noray.Addr.of(home, port_of(b)))
-        assert receive(b, mut buf) is .Some(d) && d.len == 5 && d.from == noray.Addr.of(home, port_of(a))
+        let got = receive(b, mut buf)
+        for _ in 0..1000 {
+            if got.is_some() { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+            got = receive(b, mut buf)
+        }
+        assert got is .Some(d) && d.len == 5 && d.from == noray.Addr.of(home, port_of(a))
         assert std.text.from_utf8_lossy(buf[..5]) == "hello"
     }
 }

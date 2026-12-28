@@ -1,0 +1,509 @@
+/// Ported from `test/spec/relay/*.test.mjs`, by way of noray-go's `relay_test.go`. A test's name is
+/// that of the Go test it stands for.
+///
+/// Noray's own sockets are read by the event loop, so tests that send real datagrams turn a small
+/// one by hand: see [[Bench.turn]].
+namespace noray.relay
+
+priv fn ap(s: str) -> noray.Addr { noray.Addr.parse(s) ?? noray.Addr { bits: 0 } }
+
+priv fn seconds() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1.0e9 }
+
+priv fn nanos() -> i64 needs { std.sys.Clock } { std.sys.Clock.now().to_i64() }
+
+priv const SECOND: i64 = 1_000_000_000
+
+test "TestLimiterPass" {
+    provide { std.sys.Clock.Live } {
+        let l = Limiter.new(16.0, 0.0, seconds())
+        let _ = l.take(8, seconds())
+        assert l.take(8, seconds())
+    }
+}
+
+test "TestLimiterPassAfterInterval" {
+    provide { std.sys.Clock.Live } {
+        let l = Limiter.new(160.0, 0.1, seconds())
+        let _ = l.take(16, seconds())
+        std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000 })
+        assert l.take(8, seconds())
+    }
+}
+
+test "TestLimiterThrow" {
+    provide { std.sys.Clock.Live } {
+        let l = Limiter.new(16.0, 0.0, seconds())
+        let _ = l.take(12, seconds())
+        assert !l.take(8, seconds())
+    }
+}
+
+test "TestLimiterSliceSemantics" {
+    // 128kb/s in 100ms slices = 13107.2 bytes per slice
+    let l = Limiter.new(131072.0, 0.1, 0.0)
+    assert l.take(13107, 0.0) && !l.take(1, 0.0)
+    // not past the slice yet (strictly greater is required)
+    assert !l.take(1, 0.1)
+    // the first packet of a new slice always passes, even if oversized
+    assert l.take(50000, 0.2) && !l.take(1, 0.2)
+}
+
+priv struct Pair {
+    a: Entry
+    b: Entry
+}
+
+priv fn pair(now: i64) -> Pair {
+    Pair { a: Entry.new(ap("37.89.0.5:32467"), 10001, now), b: Entry.new(ap("57.13.0.9:45357"), 10002, now) }
+}
+
+test "TestIndividualBandwidth" {
+    provide { std.sys.Clock.Live } {
+        let l = Limits { individual: 16.0, ..Limits.none() }
+        let p = pair(nanos())
+        assert l.check(mut p.a, 16, nanos()).is_none()
+        let p = pair(nanos())
+        assert l.check(mut p.a, 32, nanos()) == .Some(.IndividualBandwidth)
+        // limits are per source relay
+        assert l.check(mut p.b, 16, nanos()).is_none()
+    }
+}
+
+test "TestGlobalBandwidth" {
+    provide { std.sys.Clock.Live } {
+        let p = pair(nanos())
+        let l = Limits { global: Limiter.new(16.0, 1.0, seconds()) }
+        assert l.check(mut p.a, 4, nanos()).is_none() && l.check(mut p.b, 4, nanos()).is_none()
+        let l = Limits { global: Limiter.new(16.0, 1.0, seconds()) }
+        assert l.check(mut p.a, 12, nanos()).is_none()
+        assert l.check(mut p.b, 12, nanos()) == .Some(.GlobalBandwidth)
+    }
+}
+
+test "TestLifetime" {
+    provide { std.sys.Clock.Live } {
+        let p = pair(nanos())
+        let l = Limits { lifetime: 4.0, ..Limits.none() }
+        assert l.check(mut p.a, 4, nanos()).is_none()
+        p.a.created = nanos() - 16 * SECOND
+        assert l.check(mut p.a, 4, nanos()) == .Some(.LifetimeDuration)
+    }
+}
+
+test "TestTraffic" {
+    let l = Limits { traffic: 16.0, ..Limits.none() }
+    let p = pair(0)
+    assert l.check(mut p.a, 4, 0).is_none() && l.check(mut p.b, 4, 0).is_none()
+    let p = pair(0)
+    assert l.check(mut p.a, 12, 0).is_none() && l.check(mut p.b, 12, 0).is_none()
+    assert l.check(mut p.b, 12, 0) == .Some(.LifetimeTraffic)
+}
+
+test "TestEntryEquals" {
+    let cases: [(str, u16, str, u16, bool); 4] = [
+        ("10.0.0.1:1000", 2000, "10.0.0.1:1000", 2000, true),
+        ("10.0.0.1:1000", 2000, "10.0.0.1:1000", 2010, true),
+        ("10.0.0.1:1000", 2000, "10.0.0.2:1000", 2000, false),
+        ("10.0.0.1:1000", 2000, "10.0.0.1:1020", 2000, false),
+    ]
+    for c in cases {
+        assert Entry.new(ap(c.0), c.1, 0).same(Entry.new(ap(c.2), c.3, 0)) == c.4
+    }
+    assert Entry.new(ap("10.0.0.1:1000"), 2000, 0).id() == "10.0.0.1:1000@2000"
+}
+
+test "TestPoolAllocate" {
+    provide { std.os.Libc } {
+        let p = Pool.new()
+        let s = p.bind(0)?
+        let port = p.sockets[s.to_u64()].port
+        assert port != 0
+        assert p.len() == 1 && p.find(port) == .Some(s)
+        assert (try p.bind(port)).is_err()
+        p.clear()
+    }
+}
+
+test "TestPoolDeallocate" {
+    provide { std.os.Libc } {
+        let p = Pool.new()
+        let s = p.bind(0)?
+        let port = p.sockets[s.to_u64()].port
+        // should ignore an unknown port
+        p.unbind(port ^ 1)
+        assert p.len() == 1
+        p.unbind(port)
+        assert p.len() == 0 && p.free_count() == 0
+        // the port is really released
+        let again = noray.sockets.bind_udp(noray.Addr.of(0, port))?
+        noray.sockets.close(again)
+        p.clear()
+    }
+}
+
+test "TestPoolGetReturnPort" {
+    provide { std.os.Libc } {
+        let p = Pool.new()
+        assert (try p.take()).is_err() && p.free_count() == 0
+        let expected = p.bind(0)?
+        let got = p.take()?
+        assert got == expected && p.free_count() == 0
+        p.give(got)
+        assert p.free_count() == 1
+        // should ignore an unknown one
+        p.give(65575)
+        assert p.free_count() == 1
+        p.clear()
+    }
+}
+
+test "TestPoolLIFO" {
+    provide { std.os.Libc } {
+        let p = Pool.new()
+        let a = p.bind(0)?
+        let b = p.bind(0)?
+        assert p.take()? == b
+        assert p.take()? == a
+        p.clear()
+    }
+}
+
+/// Relays with everything a packet needs, and room to receive one.
+priv struct Bench {
+    relays: Relays
+    metrics: noray.metrics.Metrics
+    log: noray.Log
+    buf: Vec<u8>
+}
+
+priv fn bench(ports: u64) -> Bench needs { std.os.Libc } fails { std.os.Errno } {
+    let relays = Relays.new(std.crypto.SipKey.from_bytes([7; 16]))
+    for _ in 0..ports { let _ = relays.pool.bind(0)? }
+    Bench {
+        relays: move relays,
+        metrics: noray.metrics.Metrics {},
+        log: noray.Log.none(),
+        buf: Vec.filled(65536, 0),
+    }
+}
+
+/// Makes a relay and answers its port.
+priv fn Bench.create(mut b: Bench, addr: noray.Addr) -> u16 needs { std.sys.Clock } fails { NoFreePort } {
+    let n = b.relays.create(mut b.metrics, addr, nanos())?
+    b.relays.at(n).port
+}
+
+/// Relays `msg` as if it had come from `from` to `port`.
+priv fn Bench.relay(mut b: Bench, msg: [u8], from: noray.Addr, port: u16) -> bool needs { std.sys.Clock, noray.sockets.Sys } {
+    let socket = b.relays.pool.find(port)
+    b.relays.relay(mut b.metrics, mut b.log, msg, from, socket)
+}
+
+/// Relays every datagram that is waiting on a relay port.
+priv fn Bench.turn(mut b: Bench) needs { std.sys.Clock, noray.sockets.Sys } {
+    for s in 0..b.relays.pool.sockets.len() {
+        loop {
+            let got = noray.sockets.receive(b.relays.pool.sockets[s].fd, mut b.buf)
+            let .Some(d) = got else { break }
+            let _ = b.relays.relay(mut b.metrics, mut b.log, b.buf[..d.len], d.from, .Some(s.to_u32()))
+        }
+    }
+}
+
+/// A UDP socket on this machine that stands for a player.
+priv fn player() -> i32 needs { std.os.Libc } fails { std.os.Errno } { noray.sockets.bind_udp(HOME)? }
+
+priv const HOME: noray.Addr = noray.Addr { bits: 0x7f00_0001_0000 }
+
+priv fn addr_of(fd: i32) -> noray.Addr needs { std.os.Libc } { at(noray.sockets.port_of(fd)) }
+
+priv fn at(port: u16) -> noray.Addr { noray.Addr.of(HOME.ip(), port) }
+
+priv struct Heard {
+    text: str
+    port: u16
+}
+
+/// The next datagram `fd` gets while the relays run, for up to `ms` milliseconds.
+priv fn Bench.hear(mut b: Bench, fd: i32, ms: u64) -> Heard needs { std.sys.Clock, noray.sockets.Sys } {
+    let buf: [u8; 2048] = [0; 2048]
+    for _ in 0..ms {
+        b.turn()
+        if noray.sockets.receive(fd, mut buf) is .Some(d) {
+            return Heard { text: std.text.from_utf8_lossy(buf[..d.len]), port: d.from.port() }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+    Heard { text: "", port: 0 }
+}
+
+test "TestCreateRelay" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let b = bench(1)?
+        let addr = ap("88.57.0.107:32279")
+        let port = b.create(addr)?
+        assert port != 0
+        assert b.relays.len() == 1 && b.relays.find(addr).is_some()
+        // should ignore it if the relay exists
+        assert b.create(addr)? == port && b.relays.len() == 1
+        assert (try b.create(ap("88.57.0.108:1"))).is_err()
+        assert b.metrics.relay_count == 1
+        b.relays.pool.clear()
+    }
+}
+
+test "TestFreeRelay" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let b = bench(1)?
+        let addr = ap("88.57.0.107:32279")
+        let _ = b.create(addr)?
+        assert !b.relays.free(mut b.metrics, ap("89.45.0.109:32279")) && b.relays.len() == 1
+        assert b.relays.free(mut b.metrics, addr) && b.relays.len() == 0
+        assert b.relays.pool.free_count() == 1
+        assert b.metrics.relay_count == 0
+        b.relays.pool.clear()
+    }
+}
+
+test "TestHasRelay" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let b = bench(2)?
+        let _ = b.create(ap("88.57.0.107:32279"))?
+        assert b.relays.find(ap("88.57.0.107:49152")).is_none()
+        assert b.relays.find(ap("88.57.0.107:32279")).is_some()
+        b.relays.pool.clear()
+    }
+}
+
+test "TestRelay" {
+    provide { std.os.Libc, std.sys.Clock.Live, noray.sockets.Sys } {
+        let b = bench(2)?
+        let sender = player()?
+        let receiver = player()?
+        let sender_port = b.create(addr_of(sender))?
+        let receiver_port = b.create(addr_of(receiver))?
+
+        // sending to the receiver's relay port arrives from the sender's relay port
+        assert noray.sockets.send_to(sender, "Hello!", at(receiver_port))
+        let heard = b.hear(receiver, 1000)
+        assert heard.text == "Hello!" && heard.port == sender_port
+        assert b.relays.find(addr_of(receiver)) is .Some(n) && b.relays.at(n).last_sent != 0
+        assert b.relays.find(addr_of(sender)) is .Some(n) && b.relays.at(n).last_received != 0
+        assert b.metrics.relay_size.count == 1
+        noray.sockets.close(sender)
+        noray.sockets.close(receiver)
+        b.relays.pool.clear()
+    }
+}
+
+test "TestRelayIgnoreUnknownAddress" {
+    provide { std.os.Libc, std.sys.Clock.Live, noray.sockets.Sys } {
+        let b = bench(1)?
+        let port = b.create(ap("88.57.0.17:32279"))?
+        assert !b.relay("Hello!", ap("88.59.62.107:65227"), port)
+        assert b.metrics.relay_drop == 1
+        b.relays.pool.clear()
+    }
+}
+
+test "TestRelayBlockedByConstraintDoesNotCrash" {
+    provide { std.os.Libc, std.sys.Clock.Live, noray.sockets.Sys } {
+        let b = bench(2)?
+        b.relays.limits = Limits { individual: 10.0, ..Limits.none() }
+        let sender = player()?
+        let receiver = player()?
+        let _ = b.create(addr_of(sender))?
+        let port = b.create(addr_of(receiver))?
+        let msg: [u8; 100] = [0; 100]
+        assert !b.relay(msg, addr_of(sender), port)
+        assert b.metrics.relay_blocked[noray.metrics.Reason.IndividualBandwidth.index()] == 1
+        noray.sockets.close(sender)
+        noray.sockets.close(receiver)
+        b.relays.pool.clear()
+    }
+}
+
+/// Heap allocations of 200 relayed packets, after one to warm up.
+priv fn Bench.allocations(mut b: Bench, from: noray.Addr, port: u16) -> u64 needs { std.sys.Clock, noray.sockets.Sys } {
+    let msg: [u8; 120] = [0; 120]
+    let socket = b.relays.pool.find(port)
+    let _ = b.relays.relay(mut b.metrics, mut b.log, msg, from, socket)
+    let before = std.perf.heap_allocs()
+    for _ in 0..200u64 { let _ = b.relays.relay(mut b.metrics, mut b.log, msg, from, socket) }
+    std.perf.heap_allocs() - before
+}
+
+test "TestRelayHotPathAllocations" {
+    provide { std.os.Libc, std.sys.Clock.Live, noray.sockets.Sys } {
+        let b = bench(2)?
+        b.relays.limits = Limits {
+            individual: 1.0e12,
+            interval: 0.1,
+            global: Limiter.new(1.0e12, 0.1, seconds()),
+            lifetime: 3600.0,
+            traffic: 1.0e15,
+        }
+        let sender = player()?
+        let receiver = player()?
+        let _ = b.create(addr_of(sender))?
+        let port = b.create(addr_of(receiver))?
+        assert b.allocations(addr_of(sender), port) == 0
+        assert b.metrics.relay_size.count == 201
+        noray.sockets.close(sender)
+        noray.sockets.close(receiver)
+        b.relays.pool.clear()
+    }
+}
+
+// The first side to send is held until the other side has sent to its relay port; then traffic
+// flows both ways. Each router sees its own side's packet first.
+test "TestWaitForPeer" {
+    provide { std.os.Libc, std.sys.Clock.Live, noray.sockets.Sys } {
+        let b = bench(2)?
+        b.relays.wait_for_peer = true
+        let host = player()?
+        let client = player()?
+        let host_port = b.create(addr_of(host))?
+        let client_port = b.create(addr_of(client))?
+
+        // the host punches first: held, the client hears nothing
+        assert noray.sockets.send_to(host, "punch", at(client_port))
+        assert noray.sockets.send_to(host, "punch", at(client_port))
+        assert b.hear(client, 200).text == ""
+        assert b.metrics.relay_held == 2
+        // the client's first packet goes through: the host has sent to the client's relay
+        assert noray.sockets.send_to(client, "connect", at(host_port))
+        let heard = b.hear(host, 1000)
+        assert heard.text == "connect" && heard.port == client_port
+        // and now the host reaches the client
+        assert noray.sockets.send_to(host, "verify", at(client_port))
+        let heard = b.hear(client, 1000)
+        assert heard.text == "verify" && heard.port == host_port
+        assert b.metrics.relay_held == 2
+        noray.sockets.close(host)
+        noray.sockets.close(client)
+        b.relays.pool.clear()
+    }
+}
+
+// Off by default: the first packet is relayed at once, like the original.
+test "TestWaitForPeerOffByDefault" {
+    provide { std.os.Libc, std.sys.Clock.Live, noray.sockets.Sys } {
+        let b = bench(2)?
+        let sender = player()?
+        let receiver = player()?
+        let _ = b.create(addr_of(sender))?
+        let port = b.create(addr_of(receiver))?
+        assert b.relay("x", addr_of(sender), port) && b.metrics.relay_held == 0
+        noray.sockets.close(sender)
+        noray.sockets.close(receiver)
+        b.relays.pool.clear()
+    }
+}
+
+test "TestWaitForPeerHotPathAllocations" {
+    provide { std.os.Libc, std.sys.Clock.Live, noray.sockets.Sys } {
+        let b = bench(2)?
+        b.relays.wait_for_peer = true
+        let sender = player()?
+        let receiver = player()?
+        let sender_port = b.create(addr_of(sender))?
+        let port = b.create(addr_of(receiver))?
+        let _ = b.relay("open", addr_of(receiver), sender_port)
+        assert b.allocations(addr_of(sender), port) == 0
+        assert b.metrics.relay_size.count == 201
+        noray.sockets.close(sender)
+        noray.sockets.close(receiver)
+        b.relays.pool.clear()
+    }
+}
+
+test "TestCleanup" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let b = bench(4)?
+        let origin = nanos()
+        let expired = origin - 3 * SECOND
+        let rows: [(str, i64, i64); 4] = [
+            ("88.57.0.2:32276", origin, origin),
+            ("88.57.0.3:32276", origin, expired),
+            ("88.57.0.5:32276", expired, origin),
+            ("88.57.0.4:32276", expired, expired),
+        ]
+        for r in rows {
+            let n = b.relays.create(mut b.metrics, ap(r.0), origin)?
+            b.relays.entries[n.to_u64()].last_received = r.1
+            b.relays.entries[n.to_u64()].last_sent = r.2
+        }
+        assert b.relays.cleanup(mut b.metrics, 2.0, nanos()) == 1
+        for i in 0..3u64 { assert b.relays.find(ap(rows[i].0)).is_some() }
+        assert b.relays.find(ap("88.57.0.4:32276")).is_none() && b.metrics.relay_expired == 1
+        b.relays.pool.clear()
+    }
+}
+
+test "TestDynamicRelaying" {
+    provide { std.os.Libc, std.sys.Clock.Live, noray.sockets.Sys } {
+        let b = bench(3)?
+        b.relays.dynamic = true
+        let host = player()?
+        let stranger = player()?
+        let host_port = b.create(addr_of(host))?
+        for m in ["hello", "world", "use", "noray"] {
+            let _ = b.relay(m, addr_of(stranger), host_port)
+            let heard = b.hear(host, 1000)
+            assert heard.text == m
+            // should arrive from the new relay
+            assert heard.port != host_port && heard.port != 0
+        }
+        assert b.relays.len() == 2 && b.relays.find(addr_of(stranger)).is_some()
+        // the original leaked a pool port per dynamic relay; this does not
+        assert b.relays.pool.free_count() == 1
+        noray.sockets.close(host)
+        noray.sockets.close(stranger)
+        b.relays.pool.clear()
+    }
+}
+
+test "TestDynamicRelayingIgnores" {
+    provide { std.os.Libc, std.sys.Clock.Live, noray.sockets.Sys } {
+        let b = bench(2)?
+        b.relays.dynamic = true
+        let known = player()?
+        let _ = b.create(addr_of(known))?
+        // known sender, unknown target
+        assert !b.relay("x", addr_of(known), 1) && b.relays.len() == 1
+        // unknown sender, unknown target
+        assert !b.relay("x", ap("87.54.0.16:16752"), 1) && b.relays.len() == 1
+        noray.sockets.close(known)
+        b.relays.pool.clear()
+    }
+}
+
+test "TestRegistrar" {
+    provide { std.os.Libc, std.sys.Clock.Live, noray.sockets.Sys } {
+        let b = bench(0)?
+        let hosts = noray.hosts.Hosts.new(std.crypto.SipKey.from_bytes([7; 16]))
+        let n = hosts.add(noray.hosts.Host { oid: "o0001", pid: "p0001", conn: 0 })?
+        let registrar = player()?
+        let c = player()?
+        let other = player()?
+        // sender, private id, answer; the first address stays
+        let steps: [(i32, str, str); 3] = [(c, "p0001", "OK"), (other, "p0001", "OK"), (c, "nope", "Unknown host pid!")]
+        for s in steps {
+            assert noray.sockets.send_to(s.0, s.1, addr_of(registrar))
+            for _ in 0..1000u64 {
+                if noray.sockets.receive(registrar, mut b.buf) is .Some(d) {
+                    noray.registrar.handle(mut hosts, mut b.metrics, mut b.log, registrar, b.buf[..d.len], d.from)
+                    break
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+            }
+            assert b.hear(s.0, 1000).text == s.2
+            assert hosts.at(n) is .Some(h) && h.addr == .Some(addr_of(c))
+        }
+        assert b.metrics.registrar_success == 1 && b.metrics.registrar_repeat == 1 && b.metrics.registrar_fail == 1
+        noray.sockets.close(registrar)
+        noray.sockets.close(c)
+        noray.sockets.close(other)
+    }
+}
