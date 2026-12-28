@@ -87,10 +87,21 @@ srv_start() { # impl, extra docker args...
   for try in 1 2 3 4 5 6; do
     srv_rm
     docker run -d --name noray-srv --network $NET "${LIMITS[@]}" "$@" noray-$impl:bench >/dev/null
-    if wait_ready; then echo "$impl started" >>"$OUT/starts.txt"; return; fi
-    echo "$impl failed: $(docker logs noray-srv 2>&1 | grep -m1 -i error)" | tee -a "$OUT/starts.txt" >&2
+    if wait_ready && started $impl; then return; fi
   done
   return 1
+}
+
+# Whether the server is still there a second after it took its first
+# connection: on Bun the relay ports are bound later than that.
+started() { # impl
+  sleep 1
+  if [ "$(docker inspect -f '{{.State.Running}}' noray-srv)" = true ]; then
+    echo "$1 started" >>"$OUT/starts.txt"
+  else
+    echo "$1 failed: $(docker logs noray-srv 2>&1 | grep -m1 -i error)" | tee -a "$OUT/starts.txt" >&2
+    return 1
+  fi
 }
 
 wait_ready() {
@@ -102,20 +113,26 @@ loadgen() {
     -v /var/run/docker.sock:/var/run/docker.sock noray-loadgen:bench "$@"
 }
 
+startup() { # impl
+  local line
+  srv_rm
+  docker create --name noray-srv --network $NET "${LIMITS[@]}" noray-$1:bench >/dev/null
+  # probe starts first and polls every 1 ms until the TCP port accepts
+  docker run -d --name noray-probe --network $NET -v /var/run/docker.sock:/var/run/docker.sock \
+    noray-loadgen:bench probe -server noray-srv -container noray-srv -label $1 -scenario startup -timeout 20s >/dev/null
+  sleep 1
+  docker start noray-srv >/dev/null
+  docker wait noray-probe >/dev/null
+  line=$(docker logs noray-probe 2>/dev/null)
+  docker rm -f noray-probe >/dev/null
+  started $1 && [ -n "$line" ] && echo "$line" | keep startup
+}
+
 idle() {
   for i in $(seq "$REPEATS"); do
     for impl in $(order $i); do
       begin "idle/startup" $impl $i
-      srv_rm
-      docker create --name noray-srv --network $NET "${LIMITS[@]}" noray-$impl:bench >/dev/null
-      # probe starts first and polls every 1 ms until the TCP port accepts
-      docker run -d --name noray-probe --network $NET -v /var/run/docker.sock:/var/run/docker.sock \
-        noray-loadgen:bench probe -server noray-srv -container noray-srv -label $impl -scenario startup >/dev/null
-      sleep 1
-      docker start noray-srv >/dev/null
-      docker wait noray-probe >/dev/null
-      docker logs noray-probe 2>/dev/null | keep startup
-      docker rm -f noray-probe >/dev/null
+      until startup $impl; do :; done
       loadgen idle -container noray-srv -label $impl -scenario idle-default-config | keep idle
       end
     done
