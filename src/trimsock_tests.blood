@@ -123,3 +123,25 @@ test "any bytes, cut anywhere, never trap the reader" (seed: u64, mut t: std.Tap
         }
     }
 }
+
+test "a name in quotes with a character right after it" {
+    let r = Reader.new()
+    let c = all(mut r, ["\"a\"éb\nregister-host\n"])
+    assert c.len() == 2
+    assert c[1].name == "register-host"
+}
+
+test "any lines of odd pieces never trap the reader" (seed: u64, mut t: std.Tape) {
+    let pieces: [str; 16] = ["\"", "\\", " ", "é", "漢", "😀", "\r", "?", ".", "!", "|", "=", "a", "\"a\"", "\n", "7"]
+    for _ in 0..200u64 {
+        let line = ""
+        for _ in 0..1 + t.pick(8) { line.push(pieces[t.pick(16)]) }
+        line.push("\n")
+        let r = Reader.new()
+        let _ = r.ingest(line)
+        while r.next() is .Some(c) {
+            let out = std.bytes.Bytes.new()
+            push_command(mut out, c.name, c.params())
+        }
+    }
+}

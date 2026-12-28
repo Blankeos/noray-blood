@@ -223,7 +223,9 @@ priv fn parse_line(line: str) -> Option<Command> {
         while at < s.len() && s[at] != ' ' { at += 1 }
         name = line[from..at].clone()
     }
+    // The character after the name is skipped, whatever it is.
     at += 1
+    while at < s.len() && !line.is_char_boundary(at) { at += 1 }
     let chunks: Vec<Chunk> = []
     while at < s.len() && s[at] != '\n' {
         if s[at] == '"' {
