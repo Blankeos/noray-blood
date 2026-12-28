@@ -142,6 +142,7 @@ test "any lines of odd pieces never trap the reader" (seed: u64, mut t: std.Tape
         while r.next() is .Some(c) {
             let out = std.bytes.Bytes.new()
             push_command(mut out, c.name, c.params())
+            assert out.len() > 0
         }
     }
 }
