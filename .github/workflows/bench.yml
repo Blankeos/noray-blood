@@ -1,0 +1,56 @@
+# The benchmark on a quiet Linux machine, started by hand. Every scenario runs
+# all servers in turn on one runner, so compare within a scenario.
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      repeats:
+        description: Runs of every scenario
+        default: "5"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [images idle, hosts, relay, sweep, limits]
+    name: ${{ matrix.scenario }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      IMPLS: node bun go blood
+      REPEATS: ${{ inputs.repeats }}
+      NORAY_NODE_SRC: ${{ github.workspace }}/ref/node
+      NORAY_BUN_SRC: ${{ github.workspace }}/ref/bun
+      NORAY_GO_SRC: ${{ github.workspace }}/ref/go
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7 # 1.5.1, the last version on Node
+        with: { repository: foxssake/noray, ref: 4518728988ac5e385a4ef2e2ad63f3e647766223, path: ref/node }
+      - uses: actions/checkout@v7 # 1.5.7, on Bun
+        with: { repository: foxssake/noray, ref: 1edf616a60808892cfb4e87aea38707d18d7cba6, path: ref/bun }
+      - uses: actions/checkout@v7
+        with: { repository: Blankeos/noray-go, ref: 1a6338681bfc6fb5c468749bb7392d1ef818dc22, path: ref/go }
+      - run: |
+          { uname -r; docker version -f '{{.Server.Version}}'; lscpu | grep -E 'Model name|^CPU\(s\)'; free -h | sed -n 2p; } | tee machine.txt
+          sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
+      - run: |
+          for scenario in ${{ matrix.scenario }}; do
+            bench/run.sh $scenario
+            export SKIP_BUILD=1
+          done
+          cp machine.txt "bench/results/machine-$(echo '${{ matrix.scenario }}' | tr ' ' '-').txt"
+      - if: always()
+        run: cat bench/results/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        run: echo "name=results-$(echo '${{ matrix.scenario }}' | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+        id: name
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: bench/results
