@@ -6,7 +6,18 @@
 
 A simple connection orchestrator and relay to bulletproof connectivity for your online multiplayer games, written in nothing but [Blood](https://github.com/anomalyco/blood): one static binary under 1 MB, no dependencies.
 
-<!-- highlights -->
+## ✨ Highlights
+
+| | Node original | noray-go | noray-blood |
+|---|---|---|---|
+| Docker image | 489 MB | 8.8 MB | **1.4 MB** |
+| Idle memory | 20.3 MiB | 10.1 MiB | **0.4 MiB** |
+| 20 000 held hosts | 85.2 MiB | 47.3 MiB | **11.2 MiB** |
+| Relay capacity (≤ 1% loss, one CPU) | 50k packets/s | **320k packets/s** | **320k packets/s** |
+| 500 rooms x 6 players @ 30 Hz: loss, CPU | 92%, 83% | 0%, 100% | 0%, **74%** |
+| Relay over its bandwidth limit | process crashes | drops the packets | drops the packets |
+
+It uses one thread. If you have several cores to give to one relay, [noray-go goes further](#where-blood-is-not-better).
 
 ## 🧭 Why orchestration
 
@@ -166,7 +177,59 @@ The same suites against every server, in Linux containers:
 
 noray has since moved to Bun and changed some replies, so its 1.5.7 passes 17 of the 26 conformance checks. noray-go and noray-blood both follow 1.5.1.
 
-<!-- performance -->
+## 📊 Performance
+
+Original 1.5.1 on Node 22, noray-go and noray-blood, each in a local container limited to **1 CPU and 256 MB**, same config, load from noray-go's own load generator in another container (rooms of 1 host + 5 clients, 60-200 byte packets both ways). All three were measured again for this table, taking turns; medians of 3 to 5 runs. Method: [docs/adr/0003-benchmark-method.md](docs/adr/0003-benchmark-method.md). Every run, with its spread: [bench/results/mac](bench/results/mac/summary.md).
+
+**This is Docker's Linux VM on a Mac** (Apple M6), and the Mac was busy with other work (load 11 to 48 on 12 cores). Compare the columns; don't read them as what your server will do.
+
+| | Node | Go | Blood |
+|---|---|---|---|
+| Image size | 489 MB | 8.8 MB | **1.4 MB** |
+| Startup (container start to TCP ready, 2049 relay ports) | 256 ms | 61 ms | 51 ms (tie with Go: 38-86 vs 54-68) |
+| Idle, default config: memory / CPU | 20.3 MiB / 1.0% | 10.1 MiB / 0.0% | **0.4 MiB** / 0.0% |
+| 20 000 registered hosts holding TCP: memory | 85.2 MiB | 47.3 MiB | **11.2 MiB** |
+| Register 20 000 hosts (64 in parallel) | 2.46 s | 0.98 s | 0.82 s (tie with Go: 0.81-0.84 vs 0.77-1.36) |
+| 10 rooms x 6 @ 30 Hz (3 k pkt/s): CPU, latency p50 / p99 | 12.0%, 0.25 / 0.9 ms | 4.7%, 0.08 / 0.3 ms | **2.3%**, 0.06 / 0.2 ms (latency: tie with Go) |
+| 100 rooms x 6 @ 30 Hz (30 k pkt/s): CPU, latency p50 / p99 | 85%, 2.3 / 23 ms | 28%, 0.17 / 1.3 ms | **16%**, 0.17 / 1.1 ms (latency: tie with Go) |
+| 500 rooms x 6 @ 30 Hz (150 k pkt/s): loss, CPU | 92%, 83% | 0%, 100% | 0%, **74%** |
+| ... latency p50 / p99 | 5 s / 6.7 s | 8.8 / 70 ms | **2.2** / 83 ms (p99: no winner, 29-185 vs 60-73) |
+| Capacity, 50 rooms (highest rate with <= 1% loss) | 50 k pkt/s | 320 k pkt/s | 320 k pkt/s (tie) |
+| CPU per relayed packet at 240 k pkt/s | can't | 4.1 µs | **2.9 µs** |
+| Latency p50 at 200 k pkt/s | can't | 0.30 ms | 0.55 ms (Go ahead, ranges overlap: 0.25-0.53 vs 0.31-0.71) |
+| Default limits, 1000-1200 byte packets @ 30 Hz (host relay > 128 KB/s) | **crashed 3/3** | kept running, dropped 18% | kept running, dropped 18% |
+
+### On an idle Linux machine
+
+The same benchmark on GitHub's runners (4 virtual CPUs, x86, nothing else running), medians of 5 runs, with the original as it is today (1.5.7, on Bun) as a fourth server. The processor differs between scenarios, so compare within a row. Every run: [bench/results/github](bench/results/github/summary.md).
+
+| | Node | Bun | Go | Blood |
+|---|---|---|---|---|
+| Image size | 256 MB | 322 MB | 6.6 MB | **0.9 MB** |
+| Startup | 406 ms | 228 ms | 152 ms | **116 ms** |
+| Idle memory | 25.0 MiB | 18.4 MiB | 15.5 MiB | **6.1 MiB** |
+| 20 000 held hosts: memory | 175.7 MiB | 183.6 MiB | 134.1 MiB | **98.3 MiB** |
+| 100 rooms x 6 @ 30 Hz: loss, CPU | 42%, 100% | 0%, 63% | 0%, 45% | 0%, **31%** |
+| ... latency p50 / p99 | 454 ms / 13 s | 0.36 / 1.1 ms | **0.14** / 0.51 ms | 0.15 / **0.43** ms |
+| 500 rooms x 6 @ 30 Hz, more than any of them can do here | stops | stops | stops | keeps running, loses 41% |
+| Capacity, one CPU | 20 k pkt/s | 80 k pkt/s | 120 k pkt/s | 120 k pkt/s |
+| CPU at 100 k pkt/s | can't | 99%, loses 8% | 91% | **78%** |
+| **Two CPUs**, 100 k pkt/s | stops | loses 49% | **0% loss** | loses 20% |
+
+"Stops" means that the server process was gone. The likely reason is the 256 MB limit: packets waiting in the kernel count towards it, and Blood's container was measured at 512 MiB in that run, so its survival is luck as much as merit. Bun's startup time is flattering: it accepts connections before its relay ports are open.
+
+### Where Blood is not better
+
+- **More than one core.** It has one thread. With two CPUs on GitHub's runner, Go carried 160 k packets/s without loss, and Blood lost 20% of 100 k.
+- **Capacity on one core is the same as Go's.** Blood uses less of the core on the way there, but both stop at the same step. More than 90% of a relayed packet's cost is the kernel's.
+- **Latency at a moderate rate.** From about 40 k to 240 k packets/s, Go's median is often lower by a few tenths of a millisecond.
+- **A machine that is out of CPU.** One thread that has to wait for a core stops everything: one of four runs on the busy Mac lost 2.4% at 280 k packets/s, where Go lost at most 0.04%. In earlier tests, at a load over 150, some runs lost far more.
+
+Run it yourself (builds images locally, never pushes):
+
+```sh
+NORAY_NODE_SRC=/path/to/foxssake/noray NORAY_GO_SRC=/path/to/noray-go make bench
+```
 
 ## 📜 License
 
