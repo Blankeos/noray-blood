@@ -1,0 +1,5 @@
+/build/
+/.blood/
+node_modules/
+.env
+*.profdata
