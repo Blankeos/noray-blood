@@ -1,0 +1,163 @@
+/// The metrics, in the Prometheus text format as prom-client 14 writes it: same names as the
+/// original, no `_total` added to counters, and a blank line between metrics.
+namespace noray.metrics
+
+/// prom-client's default buckets.
+pub const BUCKETS: [f64; 11] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+
+/// Why a relay constraint blocked a packet.
+@derive(Copy, Eq)
+pub enum Reason {
+    IndividualBandwidth
+    GlobalBandwidth
+    LifetimeDuration
+    LifetimeTraffic
+}
+
+pub fn Reason.index(r: Reason) -> u64 {
+    match r {
+        .IndividualBandwidth => 0,
+        .GlobalBandwidth => 1,
+        .LifetimeDuration => 2,
+        .LifetimeTraffic => 3,
+    }
+}
+
+const REASONS: [str; 4] = ["individual_bandwidth", "global_bandwidth", "lifetime_duration", "lifetime_traffic"]
+
+pub struct Histogram {
+    /// How many values fell in each bucket; the last is everything above the largest.
+    priv counts: [u64; 12] = [0; 12]
+    pub count: u64 = 0
+    pub sum: f64 = 0.0
+}
+
+/// Counts one value.
+pub fn Histogram.observe(mut h: Histogram, value: f64) {
+    let i: u64 = 0
+    while i < BUCKETS.len() && value > BUCKETS[i] { i += 1 }
+    h.counts[i] += 1
+    h.count += 1
+    h.sum += value
+}
+
+/// Every number Noray keeps about its own work.
+pub struct Metrics {
+    pub active_hosts: u64 = 0
+    pub relay_duration: Histogram = Histogram {}
+    pub relay_size: Histogram = Histogram {}
+    pub relay_drop: u64 = 0
+    pub relay_count: u64 = 0
+    pub relay_expired: u64 = 0
+    /// By [[Reason.index]].
+    pub relay_blocked: [u64; 4] = [0; 4]
+    pub relay_send_error: u64 = 0
+    pub relay_held: u64 = 0
+    pub registrar_success: u64 = 0
+    pub registrar_fail: u64 = 0
+    pub registrar_repeat: u64 = 0
+}
+
+/// What the system says about this process. Fields it can't tell are `.None` and left out.
+pub struct Process {
+    pub user_seconds: f64
+    pub system_seconds: f64
+    pub start_time: f64
+    pub resident_bytes: Option<f64> = .None
+    pub virtual_bytes: Option<f64> = .None
+    pub open_fds: Option<f64> = .None
+    pub max_fds: Option<f64> = .None
+}
+
+priv fn head(mut out: std.bytes.Bytes, name: str, kind: str, help: str) {
+    if out.len() > 0 { out.push_byte('\n') }
+    out.push_str("# HELP $name $help\n# TYPE $name $kind\n")
+}
+
+priv fn single(mut out: std.bytes.Bytes, name: str, kind: str, value: f64, help: str) {
+    head(mut out, name, kind, help)
+    out.push_str("$name ${noray.config.js_number(value)}\n")
+}
+
+priv fn histogram(mut out: std.bytes.Bytes, name: str, h: Histogram, help: str) {
+    head(mut out, name, "histogram", help)
+    let below: u64 = 0
+    for i in 0..BUCKETS.len() {
+        below += h.counts[i]
+        out.push_str("${name}_bucket{le=\"${noray.config.js_number(BUCKETS[i])}\"} $below\n")
+    }
+    out.push_str("${name}_bucket{le=\"+Inf\"} ${h.count}\n")
+    out.push_str("${name}_sum ${noray.config.js_number(h.sum)}\n${name}_count ${h.count}\n")
+}
+
+/// Adds the process's metrics to `out`, named like prom-client's default ones.
+pub fn Process.write(p: Process, mut out: std.bytes.Bytes) {
+    single(mut out, "process_cpu_user_seconds_total", "counter", p.user_seconds,
+        "Total user CPU time spent in seconds.")
+    single(mut out, "process_cpu_system_seconds_total", "counter", p.system_seconds,
+        "Total system CPU time spent in seconds.")
+    single(mut out, "process_cpu_seconds_total", "counter", p.user_seconds + p.system_seconds,
+        "Total user and system CPU time spent in seconds.")
+    single(mut out, "process_start_time_seconds", "gauge", p.start_time,
+        "Start time of the process since unix epoch in seconds.")
+    if p.resident_bytes is .Some(v) {
+        single(mut out, "process_resident_memory_bytes", "gauge", v, "Resident memory size in bytes.")
+    }
+    if p.virtual_bytes is .Some(v) {
+        single(mut out, "process_virtual_memory_bytes", "gauge", v, "Virtual memory size in bytes.")
+    }
+    if p.open_fds is .Some(v) {
+        single(mut out, "process_open_fds", "gauge", v, "Number of open file descriptors.")
+    }
+    if p.max_fds is .Some(v) {
+        single(mut out, "process_max_fds", "gauge", v, "Maximum number of open file descriptors.")
+    }
+}
+
+/// Adds Noray's metrics to `out`.
+pub fn Metrics.write(m: Metrics, mut out: std.bytes.Bytes) {
+    single(mut out, "noray_active_hosts", "gauge", m.active_hosts.to_f64(), "Number of currently active hosts")
+    histogram(mut out, "noray_relay_duration", m.relay_duration, "Time it takes to relay a packet")
+    histogram(mut out, "noray_relay_size", m.relay_size, "Size of the packet being relayed")
+    single(mut out, "noray_relay_drop_count", "counter", m.relay_drop.to_f64(), "Number of relay packets dropped")
+    single(mut out, "noray_relay_count", "gauge", m.relay_count.to_f64(), "Count of currently active relays")
+    single(mut out, "noray_relay_expired", "counter", m.relay_expired.to_f64(), "Count of expired relays")
+    head(mut out, "noray_relay_blocked_count", "counter",
+        "Number of relay packets blocked by a relay constraint (the original crashed instead)")
+    for i in 0..REASONS.len() {
+        out.push_str("noray_relay_blocked_count{reason=\"${REASONS[i]}\"} ${m.relay_blocked[i]}\n")
+    }
+    single(mut out, "noray_relay_send_error_count", "counter", m.relay_send_error.to_f64(),
+        "Number of relay packets that failed to send")
+    single(mut out, "noray_relay_held_count", "counter", m.relay_held.to_f64(),
+        "Number of relay packets dropped because the target had not sent to the sender's relay yet (wait for peer)")
+    single(mut out, "noray_remote_registrar_success", "counter", m.registrar_success.to_f64(),
+        "Number of successful remote address registrations")
+    single(mut out, "noray_remote_registrar_fail", "counter", m.registrar_fail.to_f64(),
+        "Number of failed remote address registrations")
+    single(mut out, "noray_remote_registrar_repeat", "counter", m.registrar_repeat.to_f64(),
+        "Number of redundant remote address registrations")
+    out.push_byte('\n')
+}
+
+test "histogram buckets add up" {
+    let h = Histogram {}
+    for v in [0.001f64, 0.005, 0.3, 11.0] { h.observe(v) }
+    let out = std.bytes.Bytes.new()
+    histogram(mut out, "x", h, "help")
+    let text = out.to_str()?
+    assert text.starts_with("# HELP x help\n# TYPE x histogram\nx_bucket{le=\"0.005\"} 2\n")
+    assert text.contains("x_bucket{le=\"0.5\"} 3\n")
+    assert text.contains("x_bucket{le=\"10\"} 3\nx_bucket{le=\"+Inf\"} 4\nx_sum 11.306\nx_count 4\n")
+}
+
+test "metrics are separated by a blank line" {
+    let out = std.bytes.Bytes.new()
+    let m = Metrics { active_hosts: 3 }
+    m.write(mut out)
+    let text = out.to_str()?
+    assert text.starts_with("# HELP noray_active_hosts Number of currently active hosts\n")
+    assert text.contains("\nnoray_active_hosts 3\n\n# HELP noray_relay_duration ")
+    assert text.contains("\nnoray_relay_blocked_count{reason=\"lifetime_traffic\"} 0\n")
+    assert text.ends_with("noray_remote_registrar_repeat 0\n\n")
+}
