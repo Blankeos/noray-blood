@@ -12,6 +12,8 @@
 #   REPEATS   runs of every scenario, default 3; the order rotates
 #   MAX_LOAD  waits for the host's 1-minute load average to drop below this
 #   LOCK      a file to hold during each measurement, for a shared machine
+#   IDLE_ARGS, HOSTS_ARGS, RELAY_ARGS, SWEEP_ARGS
+#             more flags for the load generator, such as "-warmup 2s -window 6s"
 #   SKIP_BUILD=1  uses the images from last time
 #
 # Results: bench/results/<scenario>.jsonl, summary: bench/results/summary.md
@@ -135,7 +137,7 @@ idle() {
     for impl in $(order $i); do
       begin "idle/startup" $impl $i
       until startup $impl; do :; done
-      loadgen idle -container noray-srv -label $impl -scenario idle-default-config | keep idle
+      loadgen idle -container noray-srv -label $impl -scenario idle-default-config ${IDLE_ARGS:-} | keep idle
       end
     done
   done
@@ -147,7 +149,7 @@ hosts() {
       for impl in $(order $i); do
         begin "hosts $n" $impl $i
         srv_start $impl "${BENCH_ENV[@]}"
-        loadgen hosts -server noray-srv -container noray-srv -n $n -label $impl -scenario hosts-$n | keep hosts
+        loadgen hosts -server noray-srv -container noray-srv -n $n -label $impl -scenario hosts-$n ${HOSTS_ARGS:-} | keep hosts
         end
       done
     done
@@ -156,7 +158,7 @@ hosts() {
     for impl in $(order $i); do
       begin "hosts baseline" $impl $i
       srv_start $impl "${BENCH_ENV[@]}"
-      loadgen hosts -server noray-srv -container noray-srv -n 0 -label $impl -scenario hosts-0 | keep hosts
+      loadgen hosts -server noray-srv -container noray-srv -n 0 -label $impl -scenario hosts-0 ${HOSTS_ARGS:-} | keep hosts
       end
     done
   done
@@ -169,7 +171,7 @@ relay() {
         begin "relay $rooms rooms" $impl $i
         srv_start $impl "${BENCH_ENV[@]}"
         loadgen relay -server noray-srv -container noray-srv -rooms $rooms -players 6 -rate 30 \
-          -label $impl -scenario relay-${rooms}x6-30hz | keep relay
+          -label $impl -scenario relay-${rooms}x6-30hz ${RELAY_ARGS:-} | keep relay
         end
       done
     done
@@ -183,7 +185,7 @@ sweep() {
       srv_start $impl "${BENCH_ENV[@]}"
       loadgen relay -server noray-srv -container noray-srv -rooms 50 -players 6 \
         -sweep ${SWEEP_HZ:-40,80,120,160,200,240,280,320,360,400,440,480,520,560,640,720,800,960} -max-loss 0.01 \
-        -warmup 2s -window 8s -label $impl -scenario sweep-50x6 | keep sweep
+        -warmup 2s -window 8s -label $impl -scenario ${SWEEP_NAME:-sweep}-50x6 ${SWEEP_ARGS:-} | keep sweep
       end
     done
   done
