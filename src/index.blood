@@ -1,0 +1,101 @@
+/// A hash index over records that live elsewhere: it holds only a record's number and part of its
+/// hash, so looking up a host by its long private id doesn't cost a second copy of that id.
+namespace noray.index
+
+@derive(Copy)
+priv struct Slot {
+    hash: u32
+    /// The record's number plus one; 0 is an empty slot.
+    record: u32
+}
+
+const EMPTY: Slot = Slot { hash: 0, record: 0 }
+
+/// Open addressing with linear probing, never more than three quarters full.
+pub struct Index {
+    priv slots: Vec<Slot>
+    priv used: u64
+}
+
+pub fn Index.new() -> Index { Index { slots: [], used: 0 } }
+
+pub fn Index.len(ix: Index) -> u64 { ix.used }
+
+/// The record with this hash that `same` accepts.
+pub fn Index.find(ix: Index, hash: u32, same: u32 -> bool) -> Option<u32> {
+    if ix.used == 0 { return .None }
+    let mask = ix.slots.len() - 1
+    loop (at: u64 = hash.to_u64() & mask) {
+        let s = ix.slots[at]
+        if s.record == 0 { return .None }
+        if s.hash == hash && same(s.record - 1) { return .Some(s.record - 1) }
+        continue(at + 1 & mask)
+    }
+}
+
+priv fn put(mut slots: Vec<Slot>, s: Slot) {
+    let mask = slots.len() - 1
+    let at = s.hash.to_u64() & mask
+    while slots[at].record != 0 { at = at + 1 & mask }
+    slots[at] = s
+}
+
+/// Adds `record`, which must not be in the index yet.
+pub fn Index.add(mut ix: Index, hash: u32, record: u32) {
+    if ix.used * 4 >= ix.slots.len() * 3 {
+        let grown: Vec<Slot> = Vec.filled(std.num.max(ix.slots.len() * 2, 16), EMPTY)
+        for s in ix.slots {
+            if s.record != 0 { put(mut grown, s) }
+        }
+        ix.slots = move grown
+    }
+    put(mut ix.slots, Slot { hash, record: record + 1 })
+    ix.used += 1
+}
+
+/// Takes `record` out, and closes the gap so later records stay reachable.
+pub fn Index.remove(mut ix: Index, hash: u32, record: u32) {
+    if ix.used == 0 { return }
+    let mask = ix.slots.len() - 1
+    let gap = hash.to_u64() & mask
+    while ix.slots[gap].record != record + 1 {
+        if ix.slots[gap].record == 0 { return }
+        gap = gap + 1 & mask
+    }
+    let at = gap
+    loop {
+        at = at + 1 & mask
+        let s = ix.slots[at]
+        if s.record == 0 { break }
+        // A record may move into the gap unless its own place lies after the gap.
+        let home = s.hash.to_u64() & mask
+        if (at.wrapping_sub(home) & mask) >= (at.wrapping_sub(gap) & mask) {
+            ix.slots[gap] = s
+            gap = at
+        }
+    }
+    ix.slots[gap] = EMPTY
+    ix.used -= 1
+}
+
+test "the index agrees with a map" (seed: u64, mut t: std.Tape) {
+    let ix = Index.new()
+    let map: Map<u32, u32> = Map.new()
+    for _ in 0..300u64 {
+        // Few hashes, so that most records collide.
+        let record = t.pick(64).to_u32()
+        let hash = (record % 7).wrapping_mul(0x4000_0001)
+        if map.contains(record) {
+            ix.remove(hash, record)
+            map.remove(record)
+        } else {
+            ix.add(hash, record)
+            map.insert(record, hash)
+        }
+        assert ix.len() == map.len()
+        for r in 0..64u32 {
+            let found = ix.find((r % 7).wrapping_mul(0x4000_0001)) { x => x == r }
+            assert found.is_some() == map.contains(r)
+        }
+    }
+}
