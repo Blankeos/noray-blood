@@ -5,7 +5,7 @@
 # Images are built locally and never pushed.
 #
 #   NORAY_NODE_SRC=/path/to/foxssake/noray NORAY_GO_SRC=/path/to/noray-go \
-#     bench/run.sh [all|images|idle|hosts|relay|sweep|limits|report]
+#     bench/run.sh [all|images|idle|hosts|relay|sweep|cores|limits|report]
 #
 #   IMPLS     which servers, default "node go blood"; "bun" needs NORAY_BUN_SRC
 #   REPEATS   runs of every scenario, default 3; the order rotates
@@ -81,14 +81,20 @@ keep() { sed "s/^{/{\"host_load\":$LOAD,/" >>"$OUT/$1.jsonl"; }
 srv_rm() { docker rm -f noray-srv >/dev/null 2>&1 || true; }
 
 srv_start() { # impl, extra docker args...
-  local impl=$1; shift
-  srv_rm
-  docker run -d --name noray-srv --network $NET "${LIMITS[@]}" "$@" noray-$impl:bench >/dev/null
-  wait_ready
+  local impl=$1 try; shift
+  # noray on Bun sometimes finds one of its own ports taken and exits, so a
+  # server that dies while starting is started again, and written down.
+  for try in 1 2 3 4 5 6; do
+    srv_rm
+    docker run -d --name noray-srv --network $NET "${LIMITS[@]}" "$@" noray-$impl:bench >/dev/null
+    if wait_ready; then echo "$impl started" >>"$OUT/starts.txt"; return; fi
+    echo "$impl failed: $(docker logs noray-srv 2>&1 | grep -m1 -i error)" | tee -a "$OUT/starts.txt" >&2
+  done
+  return 1
 }
 
 wait_ready() {
-  loadgen probe -server noray-srv -timeout 60s >/dev/null
+  loadgen probe -server noray-srv -timeout 20s >/dev/null 2>&1
 }
 
 loadgen() {
@@ -157,11 +163,27 @@ sweep() {
       begin "sweep" $impl $i
       srv_start $impl "${BENCH_ENV[@]}"
       loadgen relay -server noray-srv -container noray-srv -rooms 50 -players 6 \
-        -sweep ${SWEEP_HZ:-40,80,120,160,200,240,320,400,480,560,640,720,800,960} -max-loss 0.01 \
+        -sweep ${SWEEP_HZ:-40,80,120,160,200,240,280,320,360,400,440,480,520,560,640,720,800,960} -max-loss 0.01 \
         -warmup 2s -window 8s -label $impl -scenario sweep-50x6 | keep sweep
       end
     done
   done
+}
+
+# The sweep again with two CPUs, for the servers that can use more than one.
+cores() {
+  LIMITS[0]=--cpus=2
+  for i in $(seq "$REPEATS"); do
+    for impl in $(order $i); do
+      begin "two CPUs" $impl $i
+      srv_start $impl "${BENCH_ENV[@]}"
+      loadgen relay -server noray-srv -container noray-srv -rooms 50 -players 6 \
+        -sweep 200,320,400,440,480,520,560,600,640,720,800 -max-loss 0.01 \
+        -warmup 2s -window 8s -label $impl -scenario sweep-2cpu-50x6 | keep cores
+      end
+    done
+  done
+  LIMITS[0]=--cpus=1
 }
 
 limits() {
@@ -190,7 +212,7 @@ images() {
 
 build
 case $WHAT in
-  all) images; idle; hosts; relay; sweep; limits ;;
+  all) images; idle; hosts; relay; sweep; cores; limits ;;
   report) ;;
   *) $WHAT ;;
 esac
