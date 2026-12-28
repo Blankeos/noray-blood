@@ -41,7 +41,7 @@ Even NAT punchthrough is not always viable, depending on your players' NAT setup
 
 ## 📦 Dependencies
 
-* [Blood](https://github.com/anomalyco/blood) 0.0.25, to build from source (on Linux also `clang` and `lld`)
+* [Blood](https://github.com/anomalyco/blood) 0.0.26, to build from source (on Linux also `clang` and `lld`)
 * Or just Docker: the image has no runtime dependencies (`FROM scratch`)
 
 ## 🛠️ Installation
