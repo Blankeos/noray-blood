@@ -1,0 +1,38 @@
+/// An IPv4 address and port, the only kind Noray's UDP sockets see.
+namespace noray
+
+@derive(Copy, Eq)
+pub struct Addr {
+    /// The address in the high bits, the port in the low 16.
+    pub bits: u64
+}
+
+pub fn Addr.of(ip: u32, port: u16) -> Addr { Addr { bits: ip.to_u64() << 16 | port.to_u64() } }
+
+pub fn Addr.ip(a: Addr) -> u32 { (a.bits >> 16).to_u32() }
+
+pub fn Addr.port(a: Addr) -> u16 { a.bits.to_u16() }
+
+/// `a.b.c.d:port`
+pub fn Addr.text(a: Addr) -> str {
+    let ip = a.ip()
+    "${ip >> 24}.${ip >> 16 & 255}.${ip >> 8 & 255}.${ip & 255}:${a.port()}"
+}
+
+/// Reads `a.b.c.d:port`.
+pub fn Addr.parse(s: str) -> Addr fails { std.Malformed } {
+    let colon = s.find(":") catch { std.NotFound {} => fail std.Malformed { at: 0 } }
+    let ip = std.sys.Ipv4Addr.parse(s[..colon])?
+    let port = std.num.parse_u64(s[colon + 1..]) catch { _ => fail std.Malformed { at: colon + 1 } }
+    if port > 65535 { fail std.Malformed { at: colon + 1 } }
+    Addr.of(ip.bits(), port.to_u16())
+}
+
+test "an address survives the trip through text" {
+    for text in ["0.0.0.0:0", "127.0.0.1:8890", "255.255.255.255:65535"] {
+        assert Addr.parse(text)?.text() == text
+    }
+    for bad in ["1.2.3.4", "1.2.3.4:70000", "1.2.3:4", ":1"] {
+        assert (try Addr.parse(bad)).is_err()
+    }
+}
