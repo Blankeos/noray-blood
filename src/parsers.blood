@@ -1,0 +1,300 @@
+/// The config value parsers of the original `src/config.parsers.mjs`, with JavaScript's number
+/// parsing: `parseInt` and `parseFloat` read a leading number and ignore what follows.
+namespace noray.config
+
+/// A value no parser accepts. The message says which and why.
+pub struct Invalid {
+    pub why: str
+}
+
+/// `s` without the leading whitespace `parseInt` and `parseFloat` skip.
+priv fn js_trim_left(s: [u8]) -> [u8] {
+    loop (i: u64 = 0) {
+        if i >= s.len() { break s[i..] }
+        let c = s[i]
+        if c == ' ' || (c >= '\t' && c <= '\r') { continue(i + 1) }
+        // U+00A0 and U+FEFF
+        if c == 0xc2 && i + 1 < s.len() && s[i + 1] == 0xa0 { continue(i + 2) }
+        if c == 0xef && i + 2 < s.len() && s[i + 1] == 0xbb && s[i + 2] == 0xbf { continue(i + 3) }
+        break s[i..]
+    }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// The value of digit `c` in `base` (10 or 16).
+priv fn digit_of(c: u8, base: i64) -> Option<i64> {
+    if is_digit(c) { return .Some((c - '0').to_i64()) }
+    if base == 16 && c >= 'a' && c <= 'f' { return .Some((c - 'a').to_i64() + 10) }
+    if base == 16 && c >= 'A' && c <= 'F' { return .Some((c - 'A').to_i64() + 10) }
+    .None
+}
+
+/// JavaScript's `parseInt(value)`: decimal or `0x` hex, `.None` where it gives `NaN`. A number too
+/// big for 64 bits stops growing instead of losing precision.
+pub fn parse_int(value: str) -> Option<i64> {
+    let s = js_trim_left(value)
+    let negative = s.len() > 0 && s[0] == '-'
+    let at: u64 = if s.len() > 0 && (s[0] == '-' || s[0] == '+') { 1 } else { 0 }
+    let hex = s.len() >= at + 2 && s[at] == '0' && (s[at + 1] == 'x' || s[at + 1] == 'X')
+    let base: i64 = if hex { 16 } else { 10 }
+    if hex { at += 2 }
+    let from = at
+    let n: i64 = 0
+    while at < s.len() {
+        let .Some(d) = digit_of(s[at], base) else { break }
+        if n < std.i64.MAX / base { n = n * base + d }
+        at += 1
+    }
+    if at == from { return .None }
+    .Some(if negative { -n } else { n })
+}
+
+/// How many bytes at the start of `s` JavaScript's `parseFloat` reads as a number.
+priv fn float_prefix(s: [u8]) -> u64 {
+    let at: u64 = if s.len() > 0 && (s[0] == '-' || s[0] == '+') { 1 } else { 0 }
+    let whole = at
+    while at < s.len() && is_digit(s[at]) { at += 1 }
+    let digits = at - whole
+    if at < s.len() && s[at] == '.' {
+        let point = at
+        at += 1
+        while at < s.len() && is_digit(s[at]) { at += 1 }
+        let fraction = at - point - 1
+        if digits == 0 && fraction == 0 { return 0 }
+    } else if digits == 0 {
+        return 0
+    }
+    if at < s.len() && (s[at] == 'e' || s[at] == 'E') {
+        let e = at + 1
+        if e < s.len() && (s[e] == '-' || s[e] == '+') { e += 1 }
+        let from = e
+        while e < s.len() && is_digit(s[e]) { e += 1 }
+        if e > from { at = e }
+    }
+    at
+}
+
+/// JavaScript's `parseFloat(value)`, `.None` where it gives `NaN`.
+pub fn parse_float(value: str) -> Option<f64> {
+    let s = js_trim_left(value)
+    let signed = s.len() > 0 && (s[0] == '-' || s[0] == '+')
+    let body = if signed { s[1..] } else { s }
+    if body.starts_with(b"Infinity") {
+        return .Some(if signed && s[0] == '-' { -std.f64.INFINITY } else { std.f64.INFINITY })
+    }
+    let n = float_prefix(s)
+    if n == 0 { return .None }
+    // The strict parser wants digits on both sides of the point and no plus sign.
+    let text = std.bytes.Bytes.new()
+    let from: u64 = if s[0] == '+' { 1 } else { 0 }
+    for i in from..n {
+        let c = s[i]
+        let lone = c == '.' && (i == 0 || !is_digit(s[i - 1]))
+        if lone { text.push_byte('0') }
+        text.push_byte(c)
+        if c == '.' && (i + 1 >= n || !is_digit(s[i + 1])) { text.push_byte('0') }
+    }
+    let .Ok(x) = try std.num.parse_f64_bytes(text) else { return .None }
+    .Some(x)
+}
+
+/// `boolean()`: only the exact text `true` is true; unset is `.None`.
+pub fn boolean(value: Option<str>) -> Option<bool> {
+    let .Some(v) = value else { return .None }
+    .Some(v == "true")
+}
+
+/// `integer()`: `parseInt`, `.None` when unset or not a number.
+pub fn integer(value: Option<str>) -> Option<i64> {
+    let .Some(v) = value else { return .None }
+    parse_int(v)
+}
+
+/// `number()`: `parseFloat`, `.None` when unset or not a number.
+pub fn number(value: Option<str>) -> Option<f64> {
+    let .Some(v) = value else { return .None }
+    parse_float(v)
+}
+
+/// `enumerated()`: the value if it is one of `known`.
+pub fn enumerated(value: Option<str>, known: [str]) -> Option<str> {
+    let .Some(v) = value else { return .None }
+    for k in known {
+        if k == v { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv struct Quantity {
+    n: f64
+    unit: str
+}
+
+/// A number and the letters after it: `128kb` is 128 and `kb`.
+priv fn quantity(value: str) -> Quantity fails { Invalid } {
+    let s: [u8] = value
+    let digits: u64 = 0
+    while digits < s.len() && (is_digit(s[digits]) || s[digits] == '.' || s[digits] == ',') { digits += 1 }
+    if digits == 0 { fail Invalid { why: "Can't parse input \"$value\"" } }
+    let end = digits
+    while end < s.len() && is_letter(s[end]) { end += 1 }
+    let .Some(n) = parse_float(value[..digits]) else {
+        fail Invalid { why: "Can't parse number \"${value[..digits]}\"" }
+    }
+    Quantity { n, unit: value[digits..end].lower() }
+}
+
+const BYTE_UNITS: [str; 9] = ["b", "kb", "mb", "gb", "tb", "pb", "eb", "zb", "yb"]
+
+/// `1024` to the power `n`. Exact: every result is a power of two.
+priv fn kibi(n: u64) -> f64 {
+    let x: f64 = 1.0
+    for _ in 0..n { x *= 1024.0 }
+    x
+}
+
+/// `byteSize()`: a number with an optional unit in any case. The unit is bytes and every step is
+/// 1024, so `128kb` is 131072 bytes and `1Gb` is 1073741824 bytes; the `b` never means bits.
+pub fn byte_size(value: str) -> f64 fails { Invalid } {
+    let q = quantity(value)?
+    if q.unit.is_empty() { return q.n }
+    for i in 0..BYTE_UNITS.len() {
+        if BYTE_UNITS[i] == q.unit { return q.n * kibi(i) }
+    }
+    fail Invalid { why: "Unknown byte postfix \"${q.unit}\"!" }
+}
+
+/// `duration()`: a number with an optional unit, in seconds. `m` is a minute, `mo` is 30 days and
+/// `yr` is 365 days; no unit means seconds.
+pub fn duration(value: str) -> f64 fails { Invalid } {
+    let q = quantity(value)?
+    let unit: f64 = match q.unit {
+        "" | "s" => 1.0,
+        "us" => 0.000001,
+        "ms" => 0.001,
+        "m" => 60.0,
+        "h" | "hr" => 3600.0,
+        "d" => 86400.0,
+        "w" => 604800.0,
+        "mo" => 2592000.0,
+        "yr" => 31536000.0,
+        _ => fail Invalid { why: "Unknown duration unit \"${q.unit}\"!" },
+    }
+    q.n * unit
+}
+
+@derive(Copy)
+priv struct Span {
+    from: i64
+    to: i64
+}
+
+/// The first two numbers of `part` split at `sep`, or `.None` if any piece isn't a number.
+priv fn pair_of(part: str, sep: str) -> Option<Span> {
+    let found: Vec<i64> = []
+    for piece in part.split(sep) {
+        let .Some(n) = parse_int(piece) else { return .None }
+        found.push(n)
+    }
+    .Some(Span { from: found[0], to: found[1] })
+}
+
+/// `a` before `b` as JavaScript's default `Array.sort()` puts them: compared as text.
+priv fn by_text(a: u32, b: u32) -> Ordering {
+    let x = "$a"
+    let y = "$b"
+    x.cmp(y)
+}
+
+/// `ports()`: comma separated ports (`1007`), ranges (`1024-1026`) and offsets (`2048+2`), without
+/// duplicates and sorted as text, like the original. An inverted range (`1026-1024`) crashed the
+/// original; here it adds nothing. Neither does a number that can't be a port.
+pub fn ports(value: str) -> Vec<u32> {
+    let spans: Vec<Span> = []
+    for raw in value.split(",") {
+        let part = raw.trim()
+        let bytes: [u8] = part
+        let digits = bytes.len() > 0
+        for c in bytes {
+            if !is_digit(c) { digits = false }
+        }
+        if digits {
+            if parse_int(part) is .Some(p) && p != 0 { spans.push(Span { from: p, to: p }) }
+        }
+        if part.contains("-") {
+            if pair_of(part, "-") is .Some(s) { spans.push(s) }
+        }
+        if part.contains("+") {
+            if pair_of(part, "+") is .Some(s) {
+                spans.push(Span { from: s.from, to: s.from.saturating_add(s.to) })
+            }
+        }
+    }
+    let seen: Vec<bool> = Vec.filled(65536, false)
+    let out: Vec<u32> = []
+    for s in spans {
+        let from = if s.from < 0 { 0 } else { s.from }
+        let to = if s.to > 65535 { 65535 } else { s.to }
+        loop (p: i64 = from) {
+            if p > to { break }
+            if !seen[p.to_u64()] {
+                seen[p.to_u64()] = true
+                out.push(p.to_u32())
+            }
+            continue(p + 1)
+        }
+    }
+    out.sort_by(by_text)
+    out
+}
+
+const SIZE_NAMES: [str; 9] = ["b", "kb", "Mb", "Gb", "Tb", "Pb", "Eb", "Zb", "Yb"]
+
+/// `x` the way JavaScript's `String(number)` writes the sizes and times in the logs.
+pub fn js_number(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    if s.ends_with(".0") { s[..s.len() - 2].clone() } else { s }
+}
+
+/// `formatByteSize()`: `131072.0` is `128kb`.
+pub fn format_byte_size(size: f64) -> str {
+    let step: u64 = SIZE_NAMES.len() - 1
+    for i in 0..SIZE_NAMES.len() {
+        if size < kibi(i + 1) {
+            step = i
+            break
+        }
+    }
+    "${js_number(size / kibi(step))}${SIZE_NAMES[step]}"
+}
+
+priv struct TimeUnit {
+    name: str
+    seconds: f64
+}
+
+const TIME_UNITS: [TimeUnit; 9] = [
+    TimeUnit { name: "yr", seconds: 31536000.0 },
+    TimeUnit { name: "mo", seconds: 2592000.0 },
+    TimeUnit { name: "wk", seconds: 604800.0 },
+    TimeUnit { name: "day", seconds: 86400.0 },
+    TimeUnit { name: "hr", seconds: 3600.0 },
+    TimeUnit { name: "min", seconds: 60.0 },
+    TimeUnit { name: "sec", seconds: 1.0 },
+    TimeUnit { name: "ms", seconds: 0.001 },
+    TimeUnit { name: "us", seconds: 0.000001 },
+]
+
+/// `formatDuration()`: the largest unit smaller than `seconds`, so 60 seconds is `60sec`.
+pub fn format_duration(seconds: f64) -> str {
+    for i in 0..TIME_UNITS.len() {
+        if seconds > TIME_UNITS[i].seconds || i == TIME_UNITS.len() - 1 {
+            return "${js_number(seconds / TIME_UNITS[i].seconds)}${TIME_UNITS[i].name}"
+        }
+    }
+    ""
+}
