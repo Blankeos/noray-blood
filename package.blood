@@ -1,0 +1,10 @@
+/// Noray: connection orchestrator and UDP relay for online multiplayer games.
+Package {
+    name: "noray"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    entry: "noray.main"
+    ffi: Ffi {
+        symbols: ["recvmmsg", "sendmmsg", "recvfrom", "sendto", "epoll_create1", "epoll_ctl", "epoll_wait", "accept4", "getrusage", "getrlimit", "gethostname"]
+    }
+}
