@@ -279,6 +279,8 @@ type player struct {
 type flowStat struct {
 	sent atomic.Int64
 	recv atomic.Int64
+	next atomic.Int64 // the lowest sequence number that can still come in order
+	late atomic.Int64 // datagrams overtaken by a later one of the same flow
 }
 
 type relayRun struct {
@@ -383,8 +385,8 @@ func relayCmd(args []string) error {
 			}
 		}
 		emit(res)
-		logf("rate %d Hz: offered %.0f pps, delivered %.0f pps, loss %.2f%%, p50 %v us, p99 %v us, cpu %.0f%%, alive %v",
-			hz, res["pps_offered"], res["pps_delivered"], res["loss"].(float64)*100, res["p50_us"], res["p99_us"], cpu, res["alive"])
+		logf("rate %d Hz: offered %.0f pps, delivered %.0f pps, reordered %d, loss %.2f%%, p50 %v us, p99 %v us, cpu %.0f%%, alive %v",
+			hz, res["pps_offered"], res["pps_delivered"], res["reordered"], res["loss"].(float64)*100, res["p50_us"], res["p99_us"], cpu, res["alive"])
 		if !res["alive"].(bool) || (*sweep != "" && res["loss"].(float64) > *maxLoss) {
 			break
 		}
@@ -521,6 +523,7 @@ func (r *relayRun) reset() {
 	for i := range r.flows {
 		r.flows[i].sent.Store(0)
 		r.flows[i].recv.Store(0)
+		r.flows[i].late.Store(0)
 	}
 	for _, p := range r.players {
 		p.recv.Store(0)
@@ -588,8 +591,19 @@ func (r *relayRun) receive(p *player) {
 		now := mono()
 		sent := int64(binary.LittleEndian.Uint64(buf[0:]))
 		flow := binary.LittleEndian.Uint32(buf[8:])
+		seq := int64(binary.LittleEndian.Uint32(buf[12:]))
+		late := false
+		if int(flow) < len(r.flows) {
+			// one socket, one reader: nobody else touches this flow's numbers
+			if late = seq < r.flows[flow].next.Load(); !late {
+				r.flows[flow].next.Store(seq + 1)
+			}
+		}
 		if sent >= r.winStart.Load() && sent < r.winEnd.Load() && int(flow) < len(r.flows) {
 			r.flows[flow].recv.Add(1)
+			if late {
+				r.flows[flow].late.Add(1)
+			}
 			p.recv.Add(1)
 			us := (now - sent) / 1000
 			p.mu.Lock()
@@ -602,8 +616,9 @@ func (r *relayRun) receive(p *player) {
 func (r *relayRun) result() map[string]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var sent, recv int64
+	var sent, recv, late int64
 	for i := range r.flows {
+		late += r.flows[i].late.Load()
 		sent += r.flows[i].sent.Load()
 		recv += min(r.flows[i].recv.Load(), r.flows[i].sent.Load())
 	}
@@ -631,7 +646,7 @@ func (r *relayRun) result() map[string]any {
 		maxLat = lat[len(lat)-1]
 	}
 	return map[string]any{
-		"flows": len(r.flows), "sent": sent, "received": recv, "loss": loss,
+		"flows": len(r.flows), "sent": sent, "received": recv, "reordered": late, "loss": loss,
 		"pps_offered": float64(sent) / win, "pps_delivered": float64(recv) / win,
 		"p50_us": pct(0.5), "p99_us": pct(0.99), "max_us": maxLat,
 	}
