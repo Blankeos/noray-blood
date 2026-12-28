@@ -130,6 +130,8 @@ pub struct Socket {
     /// Whether a relay ever had this port. Until then datagrams are thrown away, like those of a
     /// Node socket without a `message` listener.
     pub listening: bool = false
+    /// The last turn of the event loop that had a datagram for this port.
+    pub turn: u64 = 0
     /// The relay that has this port, plus one; 0 is none.
     priv owner: u32 = 0
 }
