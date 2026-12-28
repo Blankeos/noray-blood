@@ -1,0 +1,89 @@
+/// The registered hosts.
+///
+/// Every party, host or client, registers with `register-host` and gets an open id, which it can
+/// share, and a private id, which it only uses to register its public UDP address.
+namespace noray.hosts
+
+pub struct Host {
+    pub oid: str
+    pub pid: str
+    /// The number of the connection that registered it.
+    pub conn: u32
+    /// The public UDP address, once the registrar has seen it.
+    pub addr: Option<noray.Addr> = .None
+}
+
+impl noray.repository.Keyed for Host {
+    fn id(x: Host) -> view str { x.oid }
+}
+
+/// What came of registering an address.
+@derive(Copy, Eq)
+pub enum Registered {
+    First
+    /// The host already had an address, which stays.
+    Repeat
+    Unknown
+}
+
+pub struct Hosts {
+    priv all: noray.repository.Repository<Host>
+    priv by_pid: noray.index.Index
+    /// The first host each connection registered, plus one; 0 is none.
+    priv by_conn: Vec<u32>
+    priv key: std.crypto.SipKey
+}
+
+/// The hash key keeps clients from choosing ids that collide.
+pub fn Hosts.new(key: std.crypto.SipKey) -> Hosts {
+    Hosts { all: noray.repository.Repository.new(key), by_pid: noray.index.Index.new(), by_conn: [], key }
+}
+
+pub fn Hosts.len(h: Hosts) -> u64 { h.all.len() }
+
+pub fn Hosts.at(h: Hosts, record: u32) -> Option<view Host> { h.all.at(record) }
+
+pub fn Hosts.find(h: Hosts, oid: str) -> Option<u32> { h.all.find(oid) }
+
+pub fn Hosts.find_by_pid(h: Hosts, pid: str) -> Option<u32> {
+    h.by_pid.find(h.key.hash13(pid).to_u32()) { n => h.all.at(n) is .Some(x) && x.pid == pid }
+}
+
+/// The first host the connection registered.
+pub fn Hosts.find_by_conn(h: Hosts, conn: u32) -> Option<u32> {
+    let i = conn.to_u64()
+    if i >= h.by_conn.len() || h.by_conn[i] == 0 { .None } else { .Some(h.by_conn[i] - 1) }
+}
+
+/// Stores `host`, unless its open id is taken.
+pub fn Hosts.add(mut h: Hosts, move host: Host) -> u32 fails { noray.repository.IdInUse } {
+    let hash = h.key.hash13(host.pid).to_u32()
+    let taken = h.find_by_pid(host.pid).is_some()
+    let conn = host.conn.to_u64()
+    let record = h.all.add(move host)?
+    if !taken { h.by_pid.add(hash, record) }
+    while h.by_conn.len() <= conn { h.by_conn.push(0) }
+    if h.by_conn[conn] == 0 { h.by_conn[conn] = record + 1 }
+    record
+}
+
+/// Takes a host out, or answers `.None` if it isn't stored.
+pub fn Hosts.remove(mut h: Hosts, record: u32) -> Option<Host> {
+    let oid = if h.all.at(record) is .Some(x) { x.oid.clone() } else { return .None }
+    let gone = h.all.remove(oid)
+    if gone is .Some(x) {
+        h.by_pid.remove(h.key.hash13(x.pid).to_u32(), record)
+        let conn = x.conn.to_u64()
+        if h.by_conn[conn] == record + 1 { h.by_conn[conn] = 0 }
+    }
+    gone
+}
+
+/// Records `addr` as the public address of the host with `pid`. The first address stays.
+pub fn Hosts.register_addr(mut h: Hosts, pid: str, addr: noray.Addr) -> Registered {
+    let .Some(record) = h.find_by_pid(pid) else { return .Unknown }
+    let repeat = h.all.at(record) is .Some(x) && x.addr.is_some()
+    if repeat { return .Repeat }
+    h.all.edit(record) { x => x.addr = .Some(addr) }
+    .First
+}

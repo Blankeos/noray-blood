@@ -1,0 +1,20 @@
+/// Ported from noray-go's `hosts_test.go`.
+namespace noray.hosts
+
+test "TestRepository" {
+    let r = Hosts.new(std.crypto.SipKey.from_bytes([7; 16]))
+    let a = r.add(Host { oid: "o1", pid: "p1", conn: 3 })?
+    let b = r.add(Host { oid: "o2", pid: "p2", conn: 3 })?
+    assert (try r.add(Host { oid: "o1", pid: "", conn: 4 })).is_err()
+    assert r.find_by_conn(3) == .Some(a)
+    assert r.find_by_pid("p2") == .Some(b)
+    assert r.at(b) is .Some(x) && x.addr.is_none()
+    let addr = noray.Addr.parse("1.2.3.4:5")?
+    assert r.register_addr("p1", addr) == .First
+    assert r.register_addr("p1", noray.Addr.parse("9.9.9.9:9")?) == .Repeat
+    assert r.find("o1") is .Some(n) && r.at(n) is .Some(x) && x.addr == .Some(addr)
+    assert r.register_addr("nope", addr) == .Unknown
+    assert r.remove(a).is_some() && r.remove(a).is_none()
+    assert r.find("o1").is_none() && r.len() == 1
+    assert r.find_by_conn(3).is_none()
+}
