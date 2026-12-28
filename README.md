@@ -11,13 +11,12 @@ A simple connection orchestrator and relay to bulletproof connectivity for your 
 | | Node original | noray-go | noray-blood |
 |---|---|---|---|
 | Docker image | 489 MB | 8.8 MB | **1.4 MB** |
-| Idle memory | 20.3 MiB | 10.1 MiB | **0.4 MiB** |
+| Idle memory | 20.3 MiB | 10.1 MiB | **1.4 MiB** |
 | 20 000 held hosts | 85.2 MiB | 47.3 MiB | **11.2 MiB** |
-| Relay capacity (≤ 1% loss, one CPU) | 50k packets/s | **320k packets/s** | **320k packets/s** |
-| 500 rooms x 6 players @ 30 Hz: loss, CPU | 92%, 83% | 0%, 100% | 0%, **74%** |
+| 900k packets/s on four CPUs: loss, median latency | can't | 11.8%, 10.2 ms | **1.7%, 1.4 ms** |
 | Relay over its bandwidth limit | process crashes | drops the packets | drops the packets |
 
-It uses one thread. If you have several cores to give to one relay, [noray-go goes further](#where-blood-is-not-better).
+It relays on as many threads as it has CPUs, and takes up to 32 packets per system call. [What that gains](#threads-against-go), and [where Go is still ahead](#where-blood-is-not-better).
 
 ## 🧭 Why orchestration
 
@@ -116,7 +115,8 @@ Multi-stage build, static musl binary, final image `FROM scratch`, runs as nobod
 The full wire behaviour, quirks included, is in [docs/protocol.md](docs/protocol.md). The decisions behind this port:
 
 * [Pure Blood](docs/adr/0001-pure-blood.md): what was ported, and how
-* [One event loop](docs/adr/0002-one-event-loop.md): why one thread, and what that costs
+* [One event loop](docs/adr/0002-one-event-loop.md): how it began, on one thread
+* [Relay threads](docs/adr/0004-relay-threads.md): how several threads share the relays without a lock per packet
 * [How the benchmark measures](docs/adr/0003-benchmark-method.md)
 
 ### Protocol
@@ -199,6 +199,24 @@ Original 1.5.1 on Node 22, noray-go and noray-blood, each in a local container l
 | Latency p50 at 200 k pkt/s | can't | 0.30 ms | 0.55 ms (Go ahead, ranges overlap: 0.25-0.53 vs 0.31-0.71) |
 | Default limits, 1000-1200 byte packets @ 30 Hz (host relay > 128 KB/s) | **crashed 3/3** | kept running, dropped 18% | kept running, dropped 18% |
 
+### Threads against Go
+
+The tables above and below are from before the relays had threads. This is what those changed: 50 rooms of 6 players at rising rates, each server in turn, medians of two short runs in Docker's Linux VM on the same busy Mac. The runs differ a lot with what else the Mac was doing, so read small differences as ties. Every run: [bench/results/mac/threads.txt](bench/results/mac/threads.txt).
+
+| CPUs | Packets/s | Go: loss, p50 | One thread | Threads |
+|---|---|---|---|---|
+| 1 | 320 k | 0.1%, 3.8 ms | 0%, 0.88 ms | 0%, **0.26 ms** |
+| 1 | 480 k | 11.3%, 21 ms | 13.6%, 1.9 ms | **2.8%**, 7.3 ms |
+| 1 | 700 k | 33.1%, 55 ms | 25.8%, 69 ms | **17.0%**, 22 ms |
+| 2 | 320 k | 0%, 0.32 ms | 0%, 0.43 ms | 0%, **0.20 ms** |
+| 2 | 700 k | 0%, 0.29 ms | 0%, 1.25 ms | 0%, **0.08 ms** |
+| 2 | 900 k | 0%, 0.72 ms | 21.2%, 2.5 ms | 0%, **0.09 ms** |
+| 4 | 320 k | 0%, 0.46 ms | 0%, 0.24 ms | 0%, **0.10 ms** |
+| 4 | 700 k | 1.8%, 2.3 ms | 0.2%, 1.2 ms | **0.1%, 0.47 ms** |
+| 4 | 900 k | 11.8%, 10 ms | 21.2%, 2.5 ms | **1.7%, 1.4 ms** |
+
+None of the 90 measurements had a packet overtaken by a later one of the same flow.
+
 ### On an idle Linux machine
 
 The same benchmark on GitHub's runners (4 virtual CPUs, x86, nothing else running), medians of 5 runs, with the original as it is today (1.5.7, on Bun) as a fourth server. The processor differs between scenarios, so compare within a row. Every run: [bench/results/github](bench/results/github/summary.md).
@@ -220,10 +238,9 @@ The same benchmark on GitHub's runners (4 virtual CPUs, x86, nothing else runnin
 
 ### Where Blood is not better
 
-- **More than one core.** It has one thread. With two CPUs on GitHub's runner, Go carried 160 k packets/s without loss, and Blood lost 20% of 100 k.
-- **Capacity on one core is the same as Go's.** Blood uses less of the core on the way there, but both stop at the same step. More than 90% of a relayed packet's cost is the kernel's.
-- **Latency at a moderate rate.** From about 40 k to 240 k packets/s, Go's median is often lower by a few tenths of a millisecond.
-- **A machine that is out of CPU.** One thread that has to wait for a core stops everything: one of four runs on the busy Mac lost 2.4% at 280 k packets/s, where Go lost at most 0.04%. In earlier tests, at a load over 150, some runs lost far more.
+- **CPU time at a light load with two CPUs or more.** Waking several threads costs more than keeping one awake: at 100 k packets/s on four CPUs, 80% of a core against Go's 76% and 45% for one thread. At 320 k on two, 102% against Go's 82%.
+- **The slowest packets, sometimes.** At 320 k packets/s on two CPUs, one of two runs had a p99 of 21 ms, where Go had 3 ms.
+- **One CPU, pushed past its limit.** In the quieter of the two rounds the version with one thread carried 700 k packets/s without loss, and the threads lost 3.5%.
 
 Run it yourself (builds images locally, never pushes):
 

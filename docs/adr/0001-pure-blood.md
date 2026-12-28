@@ -20,7 +20,7 @@ Status: accepted (2026-12-29)
 
 ## What differs from noray-go
 
-- One thread for everything: see [0002](0002-one-event-loop.md).
+- One thread for everything but the relays: see [0002](0002-one-event-loop.md) and [0004](0004-relay-threads.md).
 - No `go_*` metrics. The `noray_*` and `process_*` ones are the same.
 - A metrics request's head is limited to 16 KiB (Go's default is 1 MiB), and `Host` isn't required.
 - No `NORAY_GO_TCP_MODE`: there is only one way connections are served.

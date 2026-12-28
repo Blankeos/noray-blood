@@ -13,7 +13,7 @@ The method and the load generator are [noray-go's](https://github.com/Blankeos/n
 - **Settings.** Relay scenarios raise the bandwidth limits so that they never interfere, and use ports 46000-50999. Idle, startup and "limits" use the defaults.
 - **Startup** is from the container's `StartedAt` to the first accepted connection, polled every millisecond, so it includes Docker's own work.
 - **Capacity**: 50 rooms, the rate raised step by step; the result is the highest step where the median run loses at most 1%. On the Mac, one coarse sweep found the region and then every step around it ran 4 times (Node: 3) for 4 seconds; on GitHub it is 5 sweeps with 8-second windows.
-- **Two CPUs** (GitHub only): the same sweep with `--cpus=2`, because this server has one thread and the others can use more.
+- **Two CPUs** (GitHub only): the same sweep with `--cpus=2`, because the servers differ in how they use more than one.
 - **Repeats.** 3 on the Mac (startup and idle 5), with 3 to 6-second windows (10 for the bandwidth limits); 5 on GitHub, with windows up to 15 seconds. The servers take turns within a run and a different one goes first each time. Tables show medians with the lowest and highest run.
 - **Failed starts.** noray 1.5.7 on Bun sometimes exits while starting (`EADDRINUSE`; 14 of 79 starts on GitHub). It is started again and the failure is recorded in `starts.txt`; the other servers never did this. Bun was not measured on the Mac.
 

@@ -1,6 +1,6 @@
 # 0002: One event loop for everything
 
-Status: accepted (2026-12-29)
+Status: replaced for the relays by [0004](0004-relay-threads.md) (2026-12-29). The rest still runs like this.
 
 ## Decision
 
