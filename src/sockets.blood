@@ -56,7 +56,7 @@ priv fn clock(which: i32) -> i64 needs { Sys } {
     t.sec * 1_000_000_000 + t.nsec
 }
 
-/// `CLOCK_MONOTONIC` in nanoseconds: the relays' clock. `std.sys.Clock` can't be used on a thread.
+/// `CLOCK_MONOTONIC` in nanoseconds: the relays' clock.
 pub fn now() -> i64 needs { Sys } { clock(if std.os.linux() { 1 } else { 6 }) }
 
 /// Milliseconds since 1970.

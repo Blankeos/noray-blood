@@ -13,7 +13,7 @@ Relay ports are served by threads of their own. Commands, the registrar, the met
 - **No lock per packet.** Address lookups, limits and timestamps are single atomic words. The bandwidth limits stay exact to the byte: a slice's bytes and its number share a word, so bytes only add up within the same slice. Only making and ending a relay takes a lock.
 - **Each thread counts and logs for itself**, and the metrics page adds it up.
 
-`Clock`, `Libc` and `Unsafe` can't be used on a Blood thread, so the relays call `clock_gettime` themselves, and the memory that `recvmmsg` fills is only ever an address to Blood. What Noray needs from it is copied out.
+`std.Unsafe` can't cross into a Blood thread ([anomalyco/blood#7798](https://github.com/anomalyco/blood/issues/7798)), so the memory that `recvmmsg` fills is only ever an address to Blood, and what Noray needs from it is copied out. The relays read the clock with their own `clock_gettime`; `std.sys.Clock` would work too, as a thread can use the shareable services of whoever starts it.
 
 ## Tried in a prototype and left out
 
