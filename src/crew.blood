@@ -1,0 +1,250 @@
+/// The threads that relay. They all wait on one [[noray.queue.Queue]] with every relay port in it,
+/// so whichever is free takes the next port, and a busy port keeps only one of them busy.
+///
+/// Everything else Noray does stays on the main thread, away from the packets.
+namespace noray.crew
+
+/// What all threads use at once.
+pub struct Common {
+    pub relays: noray.relay.Relays
+    priv queue: noray.queue.Queue
+    /// Held while writing to standard output.
+    pub output: std.sync.Semaphore
+}
+
+/// What one thread counted and logged. It holds this for a turn at a time.
+priv struct Lane {
+    metrics: noray.metrics.Metrics = noray.metrics.Metrics {}
+    log: noray.Log
+}
+
+pub linear struct Crew {
+    pub common: Shared<Common>
+    priv lanes: Vec<Shared<Mutex<Lane>>>
+    priv threads: Vec<std.sys.Thread<()>>
+}
+
+/// More than this has the threads wait for each other in the kernel more than it helps.
+const MOST: u32 = 8
+
+/// How many threads to relay with. One per CPU this process may use; and one more when a limit on
+/// CPU time is what keeps it at that number, because then the CPUs themselves are there: a thread
+/// that is stopped in the middle of something doesn't hold up the rest.
+pub fn size(cpus: u32, allowed: u32) -> u64 {
+    std.num.max(std.num.min(std.num.min(cpus, allowed + 1), MOST), 1).to_u64()
+}
+
+/// [[size]] for the machine and the limits this process runs under.
+pub fn size_here() -> u64 needs { std.sys.HostTelemetry } {
+    let machine = std.sys.HostTelemetry.sample()
+    let (allowed, _) = std.sys.effective_entitlement(machine)
+    size(machine.logical_cpus, allowed)
+}
+
+/// Puts `size` threads to work on the ports of `relays`.
+pub fn Crew.start(move relays: noray.relay.Relays, log: noray.Log, size: u64) -> Crew
+    needs { std.os.EpollSys, std.os.KqueueSys, std.os.Libc, std.sys.Threads, noray.sockets.Sys } fails { std.os.Errno } {
+    let queue = noray.queue.Queue.open()?
+    for i in 0..relays.pool.sockets.len() {
+        let fd = relays.pool.sockets[i].fd
+        if fd >= 0 { queue.add(fd, i.to_u32())? }
+    }
+    let common = Shared.new(Common { relays: move relays, queue, output: std.sync.Semaphore.new(1) })
+    let crew = Crew { common: move common, lanes: [], threads: [] }
+    for _ in 0..size {
+        let lane = Shared.new_mutex(Lane { log: log.sibling() })
+        let job = Job { common: crew.common.share(), lane: lane.share() }
+        crew.lanes.push(move lane)
+        let options = std.sys.Thread.Options { name: .Some("relay"), stack_bytes: .Some(STACK) }
+        let made = std.sys.Thread.spawn(move job, options) { move job => job.run() }
+        match move made {
+            .Ok(t) => crew.threads.push(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                arg.end()
+                // Fewer threads will do, but not none.
+                if crew.threads.is_empty() {
+                    crew.stop()
+                    fail std.os.Errno { code: std.os.EAGAIN }
+                }
+                break
+            }
+        }
+    }
+    crew
+}
+
+const STACK: u64 = 262_144
+
+/// Adds what the threads counted to `m`.
+pub fn Crew.count(c: Crew, mut m: noray.metrics.Metrics) {
+    for lane in c.lanes { lane.with_mutex { mut l => m.add(l.metrics) } }
+}
+
+/// Writes the main thread's log to standard output.
+pub fn flush(crew: Option<Crew>, mut log: noray.Log) needs { noray.sockets.Sys } {
+    if crew is .Some(c) { c.common.with { c => log.flush(c.output) } } else { log.flush(std.sync.Semaphore.new(1)) }
+}
+
+/// The relay port for `addr`, with a new relay if it has none or the old one expired.
+pub fn port_for(crew: Option<Crew>, mut m: noray.metrics.Metrics, addr: noray.Addr, now: i64) -> u16 fails { noray.relay.NoFreePort } {
+    let .Some(crew) = crew else { fail noray.relay.NoFreePort {} }
+    let port = crew.common.with { c =>
+        match try c.relays.create(mut m, addr, now) {
+            .Ok(n) => Option<u16>.Some(c.relays.at(n).port),
+            .Err(_) => Option<u16>.None,
+        }
+    }
+    port ?? fail noray.relay.NoFreePort {}
+}
+
+/// [[noray.relay.Relays.cleanup]] on the crew's relays.
+pub fn cleanup(crew: Option<Crew>, mut m: noray.metrics.Metrics, timeout: f64, now: i64) -> u64 {
+    if crew is .Some(c) { c.common.with { c => c.relays.cleanup(mut m, timeout, now) } } else { 0 }
+}
+
+/// Has the threads finish what they are at, and closes the relay ports.
+pub fn Crew.stop(move c: Crew) needs { std.os.EpollSys, std.os.KqueueSys, std.os.Libc, noray.sockets.Sys } {
+    let Crew { common, lanes, threads } = move c
+    let _ = common.with { c => try c.queue.stop() }
+    for t in move threads { t.join() }
+    for lane in move lanes { lane.release_mutex() }
+    match move common.try_unwrap() {
+        .Ok(c) => {
+            c.queue.close()
+            c.relays.pool.clear()
+        }
+        .Err(c) => c.release(),
+    }
+}
+
+/// What a thread is given.
+priv linear struct Job {
+    common: Shared<Common>
+    lane: Shared<Mutex<Lane>>
+}
+
+priv fn Job.end(move j: Job) {
+    let Job { common, lane } = move j
+    common.release()
+    lane.release_mutex()
+}
+
+/// A port this thread has, and how often it heard that there is something.
+@derive(Copy)
+priv struct Held {
+    socket: u32
+    heard: u32
+}
+
+/// Batches to take from one port before it is the others' turn.
+const ROUNDS: u64 = 8
+
+/// The life of a relay thread.
+priv fn Job.run(move j: Job) needs { std.os.EpollSys, std.os.KqueueSys, noray.sockets.Sys } {
+    if (try noray.batch.Batch.new()) is .Ok(b) {
+        let batch = move b
+        // Ports with more waiting than they get at a time.
+        let held: Vec<Held> = []
+        let ready: [u32; 64] = [0; 64]
+        let going = true
+        while going {
+            j.common.with { c =>
+                let n = c.queue.wait(mut ready, held.is_empty())
+                j.lane.with_mutex { mut l =>
+                    let again = std.mem.replace(mut held, [])
+                    for h in again { c.relays.serve(mut l, mut batch, h, mut held) }
+                    for i in 0..n {
+                        if ready[i] == noray.queue.STOPPED {
+                            going = false
+                        } else if c.relays.claim(ready[i]) {
+                            c.relays.serve(mut l, mut batch, Held { socket: ready[i], heard: 1 }, mut held)
+                        }
+                    }
+                    l.log.flush(c.output)
+                }
+            }
+        }
+        batch.free()
+    }
+    j.end()
+}
+
+/// Relays what waits on a port this thread has. If that is too much for one time, the port goes on
+/// the list `held`.
+priv fn noray.relay.Relays.serve(r: noray.relay.Relays, mut l: Lane, mut b: noray.batch.Batch, h: Held, mut held: Vec<Held>)
+    needs { noray.sockets.Sys } {
+    let heard = h.heard
+    for _ in 0..ROUNDS {
+        if r.relay_batch(mut l.metrics, mut l.log, mut b, h.socket) {
+            heard = r.release(h.socket, heard)
+            if heard == 0 { return }
+        }
+    }
+    held.push(Held { socket: h.socket, heard })
+}
+
+test "threads fit the CPUs" {
+    // cpus, allowed by the limit on CPU time, threads
+    for c in [(1u32, 1u32, 1u64), (12, 1, 2), (12, 2, 3), (4, 4, 4), (2, 4, 2), (64, 64, 8), (64, 1, 2)] {
+        assert size(c.0, c.1) == c.2
+    }
+}
+
+/// What the threads of a test share.
+priv struct Bout {
+    at: i64
+    limits: noray.relay.Limits
+    a: noray.relay.Entry
+    b: noray.relay.Entry
+}
+
+/// Has four threads each send 50000 packets of 7 bytes through `limits`, all at the time `at`, and
+/// answers how many passed.
+priv fn bout(move limits: noray.relay.Limits, at: i64) -> u64 needs { std.sys.Threads } {
+    let one = noray.Addr.of(1, 1)
+    let all = Shared.new(Bout { at, limits: move limits, a: noray.relay.Entry.new(one, 1, 0), b: noray.relay.Entry.new(one, 2, 0) })
+    let threads: Vec<std.sys.Thread<u64>> = []
+    for n in 0..4u64 {
+        let made = std.sys.Thread.spawn(move (all.share(), n), std.sys.Thread.Options {}) { move given =>
+            let (mine, n) = move given
+            let passed = mine.with { x =>
+                let passed: u64 = 0
+                for _ in 0..50_000 {
+                    let why = if n % 2 == 0 { x.limits.check(x.a, 7, x.at) } else { x.limits.check(x.b, 7, x.at) }
+                    if why.is_none() { passed += 1 }
+                }
+                passed
+            }
+            mine.release()
+            passed
+        }
+        match move made {
+            .Ok(t) => threads.push(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                let (mine, _) = move arg
+                mine.release()
+            }
+        }
+    }
+    let total: u64 = 0
+    for t in move threads { total += t.join() }
+    all.release()
+    total
+}
+
+test "threads agree on the limits to the byte" {
+    provide { std.sys.Threads.Live } {
+        for _ in 0..5 {
+            // each of the two senders gets 10000 bytes
+            assert bout(noray.relay.Limits { individual: 10_000.0, ..noray.relay.Limits.none() }, 1_000_000_000) == 2 * (10_000 / 7)
+            let both = noray.relay.Limiter.new(100_001.0, 1.0, 0.0)
+            assert bout(noray.relay.Limits { global: move both, ..noray.relay.Limits.none() }, 500_000_000) == 100_001 / 7
+            // a new slice begins: one thread's packet is the first, and the rest add to it
+            let both = noray.relay.Limiter.new(100_001.0, 1.0, 0.0)
+            assert bout(noray.relay.Limits { global: move both, ..noray.relay.Limits.none() }, 3_000_000_000) == 100_001 / 7
+            assert bout(noray.relay.Limits { traffic: 70_000.0, ..noray.relay.Limits.none() }, 1_000_000_000) == 2 * 9_999
+        }
+    }
+}

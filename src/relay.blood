@@ -4,80 +4,163 @@
 /// somebody's relay: it leaves through S's port towards P's owner. So a client always appears to
 /// the host as Noray at the client's relay port, and the other way round.
 ///
-/// One thread runs all of this, so nothing here locks.
+/// Several threads relay at once, over one shared [[Relays]], and a packet on its way through never
+/// waits for a lock: everything it reads or counts is a single atomic word. Making and ending relays
+/// is rare, and goes one at a time.
 namespace noray.relay
+
+/// Where a [[Limiter]] is in its slice of time. Zeroed is one that hasn't seen a packet yet.
+///
+/// Both words end in, or start with, the slice's number. That is what lets several threads count
+/// without a lock and still agree to the byte: bytes only add up when they are of the same slice.
+pub struct Slice {
+    /// When it began, in microseconds, and its number in the low 16 bits.
+    priv since: std.sync.Atomic<u64>
+    /// Its number in the high 16 bits, and the bytes it carried.
+    priv used: std.sync.Atomic<u64>
+}
+
+priv fn cell(v: u64) -> std.sync.Atomic<u64> { std.sync.Atomic.new(v) }
+
+priv fn Slice.new() -> Slice { Slice { since: cell(0), used: cell(0) } }
+
+priv fn Slice.begin(s: Slice, now: u64) { s.since.store(std.num.max(now, 1) << 16, .Relaxed) }
 
 /// Cuts time into slices of `interval` seconds that each carry `rate * interval` bytes. The first
 /// packet of a new slice always passes and starts the count at its own size; one that would
 /// overflow the slice is refused and not counted.
 @derive(Copy)
-pub struct Limiter {
-    /// Bytes per second.
-    priv rate: f64
-    priv interval: f64
-    priv used: f64 = 0.0
-    /// When the slice began, in seconds.
-    priv since: f64
+priv struct Rate {
+    /// Bytes per slice.
+    most: u64
+    /// Microseconds per slice.
+    interval: u64
 }
 
+/// More bytes than a slice can count, and than any network carries in one: no limit.
+const NO_LIMIT: u64 = 1 << 47
+
 /// An interval of zero or less means one second, like the original's default.
+priv fn Rate.of(rate: f64, interval: f64) -> Rate {
+    let interval = if interval <= 0.0 { 1.0 } else { interval }
+    let most = rate * interval
+    Rate {
+        most: if most >= NO_LIMIT.to_f64() { NO_LIMIT } else if most < 0.0 { 0 } else { most.to_u64() },
+        interval: if interval >= 1.0e12 { 1_000_000_000_000_000_000 } else { (interval * 1.0e6).to_u64() },
+    }
+}
+
+priv fn micros(seconds: f64) -> u64 { if seconds <= 0.0 { 0 } else { (seconds * 1.0e6).to_u64() } }
+
+/// Counts `size` bytes at `now` microseconds, or answers `false` if they don't fit.
+priv fn Slice.take(s: Slice, rate: Rate, size: u64, now: u64) -> bool {
+    if rate.most == NO_LIMIT { return true }
+    loop {
+        let since = s.since.load(.Acquire)
+        if since == 0 {
+            // The first packet of all begins the first slice, and has to fit.
+            let _ = s.since.compare_exchange(0, std.num.max(now, 1) << 16, .AcqRel, .Acquire)
+            continue
+        }
+        if now > (since >> 16) + rate.interval {
+            let _ = s.since.compare_exchange(since, now << 16 | (since + 1 & 0xffff), .AcqRel, .Acquire)
+            continue
+        }
+        let used = s.used.load(.Acquire)
+        let slice = since & 0xffff
+        let next = if used >> 48 == slice {
+            if (used & 0xffff_ffff_ffff) + size > rate.most { return false }
+            used + size
+        } else {
+            // Still the count of an earlier slice, unless a later one began just now.
+            if s.since.load(.Acquire) != since { continue }
+            slice << 48 | size
+        }
+        if s.used.compare_exchange(used, next, .AcqRel, .Acquire).1 { return true }
+    }
+}
+
+/// A slice with its rate.
+pub struct Limiter {
+    priv rate: Rate
+    priv slice: Slice
+}
+
+/// `rate` is in bytes per second, `now` in seconds.
 pub fn Limiter.new(rate: f64, interval: f64, now: f64) -> Limiter {
-    Limiter { rate, interval: if interval <= 0.0 { 1.0 } else { interval }, since: now }
+    let slice = Slice.new()
+    slice.begin(micros(now))
+    Limiter { rate: Rate.of(rate, interval), slice: move slice }
 }
 
 /// Counts `size` bytes, or answers `false` if they don't fit.
-pub fn Limiter.take(mut l: Limiter, size: u64, now: f64) -> bool {
-    let bytes = size.to_f64()
-    if now > l.since + l.interval {
-        l.since = now
-        l.used = bytes
-        return true
-    }
-    if l.used + bytes > l.rate * l.interval { return false }
-    l.used += bytes
-    true
-}
+pub fn Limiter.take(l: Limiter, size: u64, now: f64) -> bool { l.slice.take(l.rate, size, micros(now)) }
 
 /// One row of the relay table: traffic that arrives on `port` goes to `addr`, and traffic from
-/// `addr` leaves through `port`.
+/// `addr` leaves through `port`. There is one for each port, whether or not a relay has it.
+///
+/// What the thread on the port writes comes first, what the threads with the owner's packets write
+/// comes last.
 pub struct Entry {
-    pub addr: noray.Addr
+    /// [[noray.Addr]], or 0 when no relay has this port.
+    priv addr: std.sync.Atomic<u64>
     pub port: u16
-    /// The number of the port's socket in the pool.
-    pub socket: u32 = 0
+    /// How many threads were told that the port has something: see [[Relays.claim]].
+    priv claims: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
     /// Clock readings in nanoseconds.
-    pub created: i64
-    pub last_sent: i64 = 0
-    pub last_received: i64 = 0
-    /// Starts with the first packet.
-    priv limiter: Option<Limiter> = .None
-    priv traffic: f64 = 0.0
-    /// The sockets `addr` has sent to, a bit each. Only kept when waiting for peers.
-    priv sent_to: Vec<u64> = []
-    /// Counts up with every relay made; 0 is a row that isn't in use.
-    priv order: u64 = 0
+    pub created: std.sync.Atomic<i64>
+    priv last_sent: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
+    /// Counts up with every relay made. 0 is a port that no relay ever had: until then datagrams
+    /// are thrown away, like those of a Node socket without a `message` listener.
+    priv order: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    priv last_received: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
+    priv slice: Slice = Slice.new()
+    priv traffic: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
 }
 
-pub fn Entry.new(addr: noray.Addr, port: u16, now: i64) -> Entry { Entry { addr, port, created: now } }
+pub fn Entry.new(addr: noray.Addr, port: u16, now: i64) -> Entry {
+    Entry { addr: cell(addr.bits), port, created: std.sync.Atomic.new(now) }
+}
+
+pub fn Entry.addr(e: Entry) -> noray.Addr { noray.Addr { bits: e.addr.load(.Acquire) } }
 
 /// `<address>:<port>@<relay port>`, the original's relay id.
-pub fn Entry.id(e: Entry) -> str { "${e.addr.text()}@${e.port}" }
+pub fn Entry.id(e: Entry) -> str { "${e.addr().text()}@${e.port}" }
 
 /// Whether both are for the same address; the relay ports don't count.
-pub fn Entry.same(a: Entry, b: Entry) -> bool { a.addr == b.addr }
-
-priv fn mark_sent(mut e: Entry, socket: u32) {
-    let word = (socket / 64).to_u64()
-    while e.sent_to.len() <= word { e.sent_to.push(0) }
-    e.sent_to[word] = e.sent_to[word] | 1u64 << (socket % 64).to_u64()
-}
-
-priv fn has_sent(e: Entry, socket: u32) -> bool {
-    let word = (socket / 64).to_u64()
-    word < e.sent_to.len() && e.sent_to[word] >> (socket % 64).to_u64() & 1 == 1
-}
+pub fn Entry.same(a: Entry, b: Entry) -> bool { a.addr() == b.addr() }
 
 const UNLIMITED: f64 = 1.0e300
+
+/// Gives the row to a new relay, the `order`th one made.
+priv fn Entry.open(e: Entry, addr: noray.Addr, order: u64, now: i64) {
+    e.created.store(now, .Relaxed)
+    e.last_sent.store(0, .Relaxed)
+    e.last_received.store(now, .Relaxed)
+    e.slice.since.store(0, .Relaxed)
+    e.slice.used.store(0, .Relaxed)
+    e.traffic.store(0, .Relaxed)
+    e.order.store(order, .Relaxed)
+    // The row is ready before anyone can find it.
+    e.addr.store(addr.bits, .Release)
+}
+
+priv fn Entry.close(e: Entry) { e.addr.store(0, .Release) }
+
+/// Clock readings of the last packets to and from the owner.
+pub fn Entry.last_sent(e: Entry) -> i64 { e.last_sent.load(.Relaxed) }
+
+pub fn Entry.last_received(e: Entry) -> i64 { e.last_received.load(.Relaxed) }
+
+pub fn Entry.set_sent(e: Entry, now: i64) { e.last_sent.store(now, .Relaxed) }
+
+pub fn Entry.set_received(e: Entry, now: i64) { e.last_received.store(now, .Relaxed) }
+
+priv fn Entry.number(e: Entry) -> u64 { e.order.load(.Relaxed) }
+
+priv fn Entry.hear(e: Entry) -> u32 { e.claims.fetch_add(1, .AcqRel) }
+
+priv fn Entry.settle(e: Entry, heard: u32) -> u32 { e.claims.fetch_sub(heard, .AcqRel) - heard }
 
 /// What a packet must pass before it goes on, checked in the order of the fields. In the original
 /// a packet that didn't pass killed the process; here it is dropped and counted.
@@ -97,16 +180,13 @@ pub fn Limits.none() -> Limits { Limits { global: Limiter.new(UNLIMITED, 1.0, 0.
 
 /// Why `source` may not send `size` bytes at `now`, or `.None` if it may. As in the original, the
 /// total grows even when the packet is then refused.
-pub fn Limits.check(mut l: Limits, mut source: Entry, size: u64, now: i64) -> Option<noray.metrics.Reason> {
-    let seconds = now.to_f64() / 1.0e9
-    let own = source.limiter ?? Limiter.new(l.individual, l.interval, seconds)
-    let fits = own.take(size, seconds)
-    source.limiter = .Some(own)
-    if !fits { return .Some(.IndividualBandwidth) }
-    if !l.global.take(size, seconds) { return .Some(.GlobalBandwidth) }
-    if (now - source.created).to_f64() / 1.0e9 >= l.lifetime { return .Some(.LifetimeDuration) }
-    source.traffic += size.to_f64()
-    if source.traffic >= l.traffic { return .Some(.LifetimeTraffic) }
+pub fn Limits.check(l: Limits, source: Entry, size: u64, now: i64) -> Option<noray.metrics.Reason> {
+    let at = std.num.max(now, 0).to_u64() / 1000
+    if !source.slice.take(Rate.of(l.individual, l.interval), size, at) { return .Some(.IndividualBandwidth) }
+    if !l.global.slice.take(l.global.rate, size, at) { return .Some(.GlobalBandwidth) }
+    if (now - source.created.load(.Relaxed)).to_f64() / 1.0e9 >= l.lifetime { return .Some(.LifetimeDuration) }
+    let traffic = source.traffic.fetch_add(size, .Relaxed) + size
+    if traffic.to_f64() >= l.traffic { return .Some(.LifetimeTraffic) }
     .None
 }
 
@@ -127,22 +207,21 @@ pub struct Socket {
     /// -1 once closed.
     pub fd: i32
     pub port: u16
-    /// Whether a relay ever had this port. Until then datagrams are thrown away, like those of a
-    /// Node socket without a `message` listener.
-    pub listening: bool = false
-    /// The relay that has this port, plus one; 0 is none.
-    priv owner: u32 = 0
 }
 
-/// The relay ports. A socket keeps its number for good.
+/// The relay ports. A socket keeps its number for good, and has the row of the relay table with the
+/// same number. All ports are bound before the first relay is made.
 pub struct Pool {
     pub sockets: Vec<Socket>
-    /// Taken from the end, like the original's `Array.pop()`.
-    priv free: Vec<u32>
+    priv entries: Vec<Entry>
+    /// The numbers of the sockets no relay has, `spare` of them. Taken from the end, like the
+    /// original's `Array.pop()`.
+    priv free: Vec<std.sync.Atomic<u32>>
+    priv spare: std.sync.Atomic<u64>
     priv by_port: Map<u16, u32>
 }
 
-pub fn Pool.new() -> Pool { Pool { sockets: [], free: [], by_port: Map.new() } }
+pub fn Pool.new() -> Pool { Pool { sockets: [], entries: [], free: [], spare: cell(0), by_port: Map.new() } }
 
 /// Binds `port` on every address and answers the socket's number; port 0 picks a free one.
 pub fn Pool.bind(mut p: Pool, port: u16) -> u32 needs { std.os.Libc } fails { std.os.Errno } {
@@ -150,7 +229,9 @@ pub fn Pool.bind(mut p: Pool, port: u16) -> u32 needs { std.os.Libc } fails { st
     let bound = if port == 0 { noray.sockets.port_of(fd) } else { port }
     let socket = p.sockets.len().to_u32()
     p.sockets.push(Socket { fd, port: bound })
-    p.free.push(socket)
+    p.entries.push(Entry.new(noray.Addr { bits: 0 }, bound, 0))
+    p.free.push(std.sync.Atomic.new(0))
+    p.give(socket)
     p.by_port.insert(bound, socket)
     socket
 }
@@ -163,23 +244,38 @@ pub fn Pool.unbind(mut p: Pool, port: u16) needs { std.os.Libc } {
     let .Some(socket) = p.by_port.remove(port) else { return }
     noray.sockets.close(p.sockets[socket.to_u64()].fd)
     p.sockets[socket.to_u64()].fd = -1
-    p.free.retain { s => s != socket }
+    let kept: u64 = 0
+    for i in 0..p.free_count() {
+        let s = p.free[i].load(.Relaxed)
+        if s == socket { continue }
+        p.free[kept].store(s, .Relaxed)
+        kept += 1
+    }
+    p.spare.store(kept, .Relaxed)
 }
 
 /// How many ports are bound.
 pub fn Pool.len(p: Pool) -> u64 { p.by_port.len() }
 
 /// How many ports no relay has.
-pub fn Pool.free_count(p: Pool) -> u64 { p.free.len() }
+pub fn Pool.free_count(p: Pool) -> u64 { p.spare.load(.Relaxed) }
 
-/// Takes a free socket: the one bound or given back last.
-pub fn Pool.take(mut p: Pool) -> u32 fails { NoFreePort } {
-    p.free.pop() catch { std.NotFound {} => fail NoFreePort {} }
+/// Takes a free socket: the one bound or given back last. Like [[Pool.give]], for one thread at a
+/// time.
+pub fn Pool.take(p: Pool) -> u32 fails { NoFreePort } {
+    let spare = p.spare.load(.Relaxed)
+    if spare == 0 { fail NoFreePort {} }
+    p.spare.store(spare - 1, .Relaxed)
+    p.free[spare - 1].load(.Relaxed)
 }
 
 /// Makes a socket free again. One that isn't bound is ignored.
-pub fn Pool.give(mut p: Pool, socket: u32) {
-    if socket.to_u64() < p.sockets.len() && p.sockets[socket.to_u64()].fd >= 0 { p.free.push(socket) }
+pub fn Pool.give(p: Pool, socket: u32) {
+    if socket.to_u64() >= p.sockets.len() || p.sockets[socket.to_u64()].fd < 0 { return }
+    let spare = p.spare.load(.Relaxed)
+    if spare == p.free.len() { return }
+    p.free[spare].store(socket, .Relaxed)
+    p.spare.store(spare + 1, .Relaxed)
 }
 
 /// Closes every socket.
@@ -190,163 +286,244 @@ pub fn Pool.clear(mut p: Pool) needs { std.os.Libc } {
     p = Pool.new()
 }
 
+/// All relays, for every thread to use at once. The settings are made before that.
 pub struct Relays {
     pub pool: Pool
     pub limits: Limits
     /// Whether an unknown sender gets a relay when it sends to somebody's relay port.
     pub dynamic: bool = false
-    /// Whether traffic to an address waits until that address has sent to the sender's port.
-    ///
-    /// Some home routers break a mapping when a packet comes in before the local side has sent to
-    /// that endpoint: the pair is blocked from then on, and the local side's own packets leave from
-    /// another public port, which the relay doesn't know. Holding the early side's first packets
-    /// makes every router see its own side's packet first. Game protocols resend those anyway.
-    pub wait_for_peer: bool = false
-    priv entries: Vec<Entry>
-    priv spare: Vec<u32>
-    /// By address, with a keyed hash: anyone can send from an address of their choosing.
-    priv by_addr: noray.index.Index
-    priv key: std.crypto.SipKey
-    priv made: u64 = 0
+    /// By address: see [[noray.table]].
+    priv by_addr: noray.table.Table
+    priv live: std.sync.Atomic<u64>
+    /// Held to make or end a relay.
+    priv change: std.sync.Semaphore
+    priv made: std.sync.Atomic<u64>
+    /// Which sockets each relay's owner has sent to, a row of bits each. Empty unless traffic waits
+    /// for peers.
+    priv sent_to: Vec<std.sync.Atomic<u64>> = []
 }
 
 pub fn Relays.new(key: std.crypto.SipKey) -> Relays {
     Relays {
         pool: Pool.new(),
         limits: Limits.none(),
-        entries: [],
-        spare: [],
-        by_addr: noray.index.Index.new(),
-        key,
+        by_addr: noray.table.Table.new(key),
+        live: cell(0),
+        change: std.sync.Semaphore.new(1),
+        made: cell(0),
     }
 }
 
-priv fn hash_of(key: std.crypto.SipKey, addr: noray.Addr) -> u32 { key.hash13_le(addr.bits, 8).to_u32() }
-
-/// The number of the relay for `addr`.
-pub fn Relays.find(r: Relays, addr: noray.Addr) -> Option<u32> {
-    r.by_addr.find(hash_of(r.key, addr)) { n => r.entries[n.to_u64()].addr == addr }
+/// Binds a relay port and answers the number of its socket.
+pub fn Relays.bind(mut r: Relays, port: u16) -> u32 needs { std.os.Libc } fails { std.os.Errno } {
+    let socket = r.pool.bind(port)?
+    r.by_addr.fit(r.pool.sockets.len())
+    socket
 }
 
-pub fn Relays.at(r: Relays, relay: u32) -> view Entry { r.entries[relay.to_u64()] }
+/// From now on, traffic to an address waits until that address has sent to the sender's port.
+///
+/// Some home routers break a mapping when a packet comes in before the local side has sent to that
+/// endpoint: the pair is blocked from then on, and the local side's own packets leave from another
+/// public port, which the relay doesn't know. Holding the early side's first packets makes every
+/// router see its own side's packet first. Game protocols resend those anyway.
+pub fn Relays.wait_for_peers(mut r: Relays) {
+    r.sent_to = Vec.zeroed_atomic_u64(r.pool.sockets.len() * r.row())
+}
 
-pub fn Relays.len(r: Relays) -> u64 { r.by_addr.len() }
+/// Words in a row of `sent_to`.
+priv fn Relays.row(r: Relays) -> u64 { (r.pool.sockets.len() + 63) / 64 }
+
+/// Notes that the owner of socket `from` has sent to `to`, and answers whether `to`'s has ever
+/// sent to `from`.
+priv fn Relays.met(r: Relays, from: u32, to: u32) -> bool {
+    let (a, b) = (from.to_u64(), to.to_u64())
+    let _ = r.sent_to[a * r.row() + b / 64].fetch_or(1u64 << b % 64, .SeqCst)
+    r.sent_to[b * r.row() + a / 64].load(.SeqCst) >> a % 64 & 1 == 1
+}
+
+/// The number of the relay for `addr`, which is that of its socket.
+pub fn Relays.find(r: Relays, addr: noray.Addr) -> Option<u32> { r.by_addr.find(addr) }
+
+pub fn Relays.at(r: Relays, relay: u32) -> view Entry { r.pool.entries[relay.to_u64()] }
+
+pub fn Relays.len(r: Relays) -> u64 { r.live.load(.Relaxed) }
 
 /// The relay for `addr`, made on a free port if there is none.
-pub fn Relays.create(mut r: Relays, mut m: noray.metrics.Metrics, addr: noray.Addr, now: i64) -> u32 fails { NoFreePort } {
-    if r.find(addr) is .Some(n) { return n }
-    let socket = r.pool.take()?
-    let n = r.spare.pop() ?? r.entries.len().to_u32()
-    r.made += 1
-    let e = Entry {
-        socket,
-        last_received: now,
-        order: r.made,
-        ..Entry.new(addr, r.pool.sockets[socket.to_u64()].port, now)
+pub fn Relays.create(r: Relays, mut m: noray.metrics.Metrics, addr: noray.Addr, now: i64) -> u32 fails { NoFreePort } {
+    r.change.with_permit(1) {
+        if r.find(addr) is .Some(n) { return n }
+        let n = r.pool.take()?
+        if r.sent_to.len() > 0 {
+            for w in 0..r.row() { r.sent_to[n.to_u64() * r.row() + w].store(0, .Relaxed) }
+        }
+        r.at(n).open(addr, r.made.fetch_add(1, .Relaxed) + 1, now)
+        r.by_addr.add(addr, n)
+        let _ = r.live.fetch_add(1, .Relaxed)
+        m.relay_count = m.relay_count.wrapping_add(1)
+        n
     }
-    if n.to_u64() == r.entries.len() { r.entries.push(move e) } else { r.entries[n.to_u64()] = move e }
-    r.by_addr.add(hash_of(r.key, addr), n)
-    r.pool.sockets[socket.to_u64()].owner = n + 1
-    r.pool.sockets[socket.to_u64()].listening = true
-    m.relay_count += 1
-    n
 }
 
 /// Ends the relay for `addr` and frees its port; `false` if it has none.
-pub fn Relays.free(mut r: Relays, mut m: noray.metrics.Metrics, addr: noray.Addr) -> bool {
-    let .Some(n) = r.find(addr) else { return false }
-    let socket = r.entries[n.to_u64()].socket
-    r.by_addr.remove(hash_of(r.key, addr), n)
-    r.pool.sockets[socket.to_u64()].owner = 0
-    r.pool.give(socket)
-    r.entries[n.to_u64()] = Entry.new(noray.Addr { bits: 0 }, 0, 0)
-    r.spare.push(n)
-    m.relay_count -= 1
+pub fn Relays.free(r: Relays, mut m: noray.metrics.Metrics, addr: noray.Addr) -> bool {
+    r.change.with_permit(1) {
+        let .Some(n) = r.find(addr) else { return false }
+        r.by_addr.remove(addr)
+        r.at(n).close()
+        r.pool.give(n)
+        let _ = r.live.fetch_sub(1, .Relaxed)
+        m.relay_count = m.relay_count.wrapping_sub(1)
+        true
+    }
+}
+
+/// Decides on a packet of `size` bytes that came from `from` to the port of `socket`: the socket it
+/// goes out through, or `.None` if it doesn't. Doesn't allocate.
+priv fn Relays.route(r: Relays, mut m: noray.metrics.Metrics, mut log: noray.Log, size: u64, from: noray.Addr, socket: u32, now: i64)
+    -> Option<u32> needs { noray.sockets.Sys } {
+    let known = socket.to_u64() < r.pool.entries.len()
+    let target = if known { r.at(socket).addr() } else { noray.Addr { bits: 0 } }
+    let .Some(source) = r.find(from) else {
+        drop(mut m, now)
+        if r.dynamic && target.bits != 0 && r.welcome(mut m, mut log, from, target) {
+            return r.route(mut m, mut log, size, from, socket, now)
+        }
+        return .None
+    }
+    if target.bits == 0 {
+        drop(mut m, now)
+        return .None
+    }
+    if r.sent_to.len() > 0 && !r.met(source, socket) {
+        m.relay_held += 1
+        return .None
+    }
+    if r.limits.check(r.at(source), size, now) is .Some(reason) {
+        m.relay_blocked[reason.index()] += 1
+        if log.keeps(.Trace) {
+            let fields: [(str, noray.Field); 2] = [("relay", .Text(r.at(source).id())), ("err", .Text(reason_text(reason)))]
+            log.line_at(noray.sockets.wall_ms(), .Trace, NAME, fields, "Blocked relay packet")
+        }
+        return .None
+    }
+    .Some(source)
+}
+
+priv fn drop(mut m: noray.metrics.Metrics, since: i64) needs { noray.sockets.Sys } {
+    m.relay_drop += 1
+    m.relay_duration.observe(elapsed(since))
+}
+
+/// Seconds since a clock reading.
+priv fn elapsed(since: i64) -> f64 needs { noray.sockets.Sys } { (noray.sockets.now() - since).to_f64() / 1.0e9 }
+
+const NAME: str = "UDPRelayHandler"
+
+/// Gives an unknown sender a relay of its own; `false` if there is no port for it.
+priv fn Relays.welcome(r: Relays, mut m: noray.metrics.Metrics, mut log: noray.Log, from: noray.Addr, to: noray.Addr) -> bool
+    needs { noray.sockets.Sys } {
+    if log.keeps(.Info) {
+        log.line_at(noray.sockets.wall_ms(), .Info, NAME, [("from", .Text(from.text())), ("to", .Text(to.text()))], "Creating dynamic relay")
+    }
+    let n = r.create(mut m, from, noray.sockets.now()) catch {
+        NoFreePort {} => {
+            log.line_at(noray.sockets.wall_ms(), .Warn, NAME, [("from", .Text(from.text())), ("err", .Text(NO_FREE_PORT))], "Failed to create dynamic relay")
+            return false
+        }
+    }
+    if log.keeps(.Info) {
+        log.line_at(noray.sockets.wall_ms(), .Info, NAME, [("relay", .Text(r.at(n).id()))], "Relay created, sending 1 packets")
+    }
     true
 }
 
 /// Sends `msg`, which came from `from` to the port of `socket`, on to whoever has that port.
-/// Answers whether it was sent. Doesn't allocate.
-pub fn Relays.relay(mut r: Relays, mut m: noray.metrics.Metrics, mut log: noray.Log, msg: [u8], from: noray.Addr, socket: Option<u32>)
-    -> bool needs { std.sys.Clock, noray.sockets.Sys } {
-    let now = std.sys.Clock.now().to_i64()
-    let target = if socket is .Some(s) { r.pool.sockets[s.to_u64()].owner } else { 0 }
-    let source = r.find(from)
-    if target == 0 || source.is_none() {
-        m.relay_drop += 1
-        m.relay_duration.observe((std.sys.Clock.now().to_i64() - now).to_f64() / 1.0e9)
-        if r.dynamic && source.is_none() && target != 0 {
-            return relay_new(mut r, mut m, mut log, msg, from, socket)
-        }
-        return false
-    }
-    let src = (source ?? 0).to_u64()
-    let dst = (target - 1).to_u64()
-    if r.wait_for_peer {
-        mark_sent(mut r.entries[src], r.entries[dst].socket)
-        if !has_sent(r.entries[dst], r.entries[src].socket) {
-            m.relay_held += 1
-            return false
-        }
-    }
-    if r.limits.check(mut r.entries[src], msg.len(), now) is .Some(reason) {
-        m.relay_blocked[reason.index()] += 1
-        if log.keeps(.Trace) {
-            let fields: [(str, noray.Field); 2] = [("relay", .Text(r.entries[src].id())), ("err", .Text(reason_text(reason)))]
-            log.line(.Trace, NAME, fields, "Blocked relay packet")
-        }
-        return false
-    }
-    let fd = r.pool.sockets[r.entries[src].socket.to_u64()].fd
-    if !noray.sockets.send_to(fd, msg, r.entries[dst].addr) {
+/// Answers whether it was sent.
+pub fn Relays.relay(r: Relays, mut m: noray.metrics.Metrics, mut log: noray.Log, msg: [u8], from: noray.Addr, socket: Option<u32>)
+    -> bool needs { noray.sockets.Sys } {
+    let now = noray.sockets.now()
+    let socket = socket ?? std.u32.MAX
+    let .Some(source) = r.route(mut m, mut log, msg.len(), from, socket, now) else { return false }
+    let target = r.at(socket)
+    if !noray.sockets.send_to(r.pool.sockets[source.to_u64()].fd, msg, target.addr()) {
         m.relay_send_error += 1
         return false
     }
-    r.entries[src].last_received = now
-    r.entries[dst].last_sent = now
+    r.at(source).set_received(now)
+    target.set_sent(now)
     m.relay_size.observe(msg.len().to_f64())
-    m.relay_duration.observe((std.sys.Clock.now().to_i64() - now).to_f64() / 1.0e9)
+    m.relay_duration.observe(elapsed(now))
     true
 }
 
-const NAME: str = "UDPRelayHandler"
-
-/// Gives an unknown sender a relay of its own, and relays its packet.
-priv fn relay_new(mut r: Relays, mut m: noray.metrics.Metrics, mut log: noray.Log, msg: [u8], from: noray.Addr, socket: Option<u32>)
-    -> bool needs { std.sys.Clock, noray.sockets.Sys } {
-    let target = r.pool.sockets[(socket ?? 0).to_u64()].owner - 1
-    let to = r.entries[target.to_u64()].addr
-    if log.keeps(.Info) {
-        log.line(.Info, NAME, [("from", .Text(from.text())), ("to", .Text(to.text()))], "Creating dynamic relay")
-    }
-    let n = r.create(mut m, from, std.sys.Clock.now().to_i64()) catch {
-        NoFreePort {} => {
-            log.line(.Warn, NAME, [("from", .Text(from.text())), ("err", .Text(NO_FREE_PORT))], "Failed to create dynamic relay")
-            return false
+/// Relays the datagrams that wait on `socket`, one [[noray.batch.Batch]] at most, and answers
+/// whether that was all of them. Those from one sender to one port go on in the order they came.
+/// Doesn't allocate.
+pub fn Relays.relay_batch(r: Relays, mut m: noray.metrics.Metrics, mut log: noray.Log, mut b: noray.batch.Batch, socket: u32) -> bool
+    needs { noray.sockets.Sys } {
+    let got = b.receive(r.pool.sockets[socket.to_u64()].fd)
+    let target = r.at(socket)
+    if got == 0 || target.number() == 0 { return got < noray.batch.MOST }
+    let now = noray.sockets.now()
+    let sent: u64 = 0
+    let i: u64 = 0
+    while i < got {
+        // All that one sender has here in a row leaves with one call.
+        let from = b.from(i)
+        let out: Option<u32> = .None
+        while i < got && b.from(i) == from {
+            if r.route(mut m, mut log, b.size(i), from, socket, now) is .Some(source) {
+                b.put(i)
+                out = .Some(source)
+            }
+            i += 1
+        }
+        let .Some(source) = out else { continue }
+        let before = sent
+        m.relay_send_error += b.send(r.pool.sockets[source.to_u64()].fd, target.addr()) { size =>
+            m.relay_size.observe(size.to_f64())
+            sent += 1
+        }
+        if sent > before {
+            r.at(source).set_received(now)
+            target.set_sent(now)
         }
     }
-    if log.keeps(.Info) {
-        log.line(.Info, NAME, [("relay", .Text(r.at(n).id()))], "Relay created, sending 1 packets")
-    }
-    r.relay(mut m, mut log, msg, from, socket)
+    let took = elapsed(now)
+    for _ in 0..sent { m.relay_duration.observe(took) }
+    got < noray.batch.MOST
 }
+
+/// Asks for the port of `socket`, after hearing that it has something. Only the thread that gets
+/// `true` may take datagrams from it, until it gives up its claim: that keeps them in order. The
+/// others go on, as the one that has the port will hear that there is more.
+pub fn Relays.claim(r: Relays, socket: u32) -> bool { r.at(socket).hear() == 0 }
+
+/// Gives up the port, unless other threads heard of more since. Then the answer is how many times
+/// that was, and the port is still this thread's.
+pub fn Relays.release(r: Relays, socket: u32, heard: u32) -> u32 { r.at(socket).settle(heard) }
 
 /// The original's words for an empty pool.
 pub const NO_FREE_PORT: str = "No more free ports!"
 
-priv fn idle_for(e: Entry, now: i64) -> f64 { (now - std.num.max(e.last_sent, e.last_received)).to_f64() }
+priv fn Entry.idle(e: Entry, now: i64) -> f64 {
+    (now - std.num.max(e.last_sent.load(.Relaxed), e.last_received.load(.Relaxed))).to_f64()
+}
 
 /// Ends relays without traffic in either direction for `timeout` seconds, oldest first, and
 /// answers how many.
-pub fn Relays.cleanup(mut r: Relays, mut m: noray.metrics.Metrics, timeout: f64, now: i64) -> u64 {
+pub fn Relays.cleanup(r: Relays, mut m: noray.metrics.Metrics, timeout: f64, now: i64) -> u64 {
     let expired: Vec<(u64, noray.Addr)> = []
-    for e in r.entries {
-        if e.order != 0 && idle_for(e, now) >= timeout * 1.0e9 { expired.push((e.order, e.addr)) }
+    for i in 0..r.pool.entries.len() {
+        let e = r.at(i.to_u32())
+        if e.addr().bits != 0 && e.idle(now) >= timeout * 1.0e9 { expired.push((e.number(), e.addr())) }
     }
     expired.sort_by_key { x => x.0 }
+    let freed: u64 = 0
     for x in expired {
-        let _ = r.free(mut m, x.1)
-        m.relay_expired += 1
+        if r.free(mut m, x.1) { freed += 1 }
     }
-    expired.len()
+    m.relay_expired += freed
+    freed
 }

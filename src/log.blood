@@ -1,8 +1,8 @@
 /// Log lines as JSON, in the shape pino writes them:
 /// `{"level":30,"time":1700000000000,"pid":1,"hostname":"..","name":"noray",..,"msg":".."}`.
 ///
-/// Lines collect in a buffer that the event loop writes out before it waits, so a busy turn costs
-/// one system call.
+/// Lines collect in a buffer that its thread writes out before it waits, so a busy turn costs one
+/// system call.
 namespace noray
 
 /// Level numbers are pino's.
@@ -65,15 +65,45 @@ pub fn Log.new(level: str, pid: u32, hostname: str) -> Log {
 /// A log that keeps nothing, for tests.
 pub fn Log.none() -> Log { Log.new("silent", 0, "") }
 
+/// An empty log with the same settings, for another thread.
+pub fn Log.sibling(l: Log) -> Log {
+    Log { threshold: l.threshold, middle: l.middle.clone(), out: std.bytes.Bytes.new() }
+}
+
+/// Writes the lines to standard output, all of them before another thread's.
+pub fn Log.flush(mut l: Log, output: std.sync.Semaphore) needs { noray.sockets.Sys } {
+    if l.out.len() == 0 { return }
+    output.with_permit(1) {
+        let at: u64 = 0
+        let len = l.out.len()
+        while at < len {
+            let sent = noray.sockets.Sys.write(1, l.out.view_range(at, len)) catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    // Standard output is full or gone. Relaying matters more than the log.
+                    break
+                }
+            }
+            at += sent.to_u64()
+        }
+    }
+    l.out.clear()
+}
+
 pub fn Log.keeps(l: Log, level: Level) -> bool { level.number() >= l.threshold }
 
 /// Adds one line from the part of Noray called `name`.
 pub fn Log.line(mut l: Log, level: Level, name: str, fields: [(str, Field)], msg: str) needs { std.sys.Clock } {
+    if l.keeps(level) { l.line_at(std.sys.Clock.wall().ns / 1_000_000, level, name, fields, msg) }
+}
+
+/// [[Log.line]] at `ms` milliseconds since 1970.
+pub fn Log.line_at(mut l: Log, ms: i64, level: Level, name: str, fields: [(str, Field)], msg: str) {
     if !l.keeps(level) { return }
     l.out.push_str("{\"level\":")
     l.out.push_u64(level.number().to_u64())
     l.out.push_str(",\"time\":")
-    l.out.push_i64(std.sys.Clock.wall().ns / 1_000_000)
+    l.out.push_i64(ms)
     l.out.push_bytes(l.middle.view_of())
     std.json.push_str(mut l.out, name)
     for f in fields {

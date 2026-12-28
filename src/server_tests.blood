@@ -1,19 +1,26 @@
 /// Ported from noray-go's `server_test.go`, which mirrors the original's `test/e2e`. The server
-/// has no thread of its own here: whoever waits for something turns its event loop.
+/// relays on threads of its own; for the rest, whoever waits for something turns its event loop.
 namespace noray.server
 
 priv const HOME: u32 = 0x7f00_0001
 
 priv fn started() -> Server
-    needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
-    fails { Failed, noray.config.Invalid } {
+    needs {
+        std.os.EpollSys, std.os.KqueueSys, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.HostTelemetry,
+        std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Threads, noray.sockets.Sys
+    } fails { Failed, noray.config.Invalid } {
     let vars: Map<str, str> = Map.new()
     for name in ["NORAY_SOCKET_HOST", "NORAY_HTTP_HOST"] { vars.insert(name.clone(), "127.0.0.1") }
     for name in ["NORAY_SOCKET_PORT", "NORAY_HTTP_PORT", "NORAY_UDP_REGISTRAR_PORT"] { vars.insert(name.clone(), "0") }
     let config = noray.config.from_vars(vars)?
     config.udp_relay.ports = [0, 0, 0, 0]
     let s = Server.new(move config, noray.Log.none())?
-    s.start()?
+    s.start() catch {
+        Failed { why } => {
+            s.abandon()
+            fail Failed { why }
+        }
+    }
     s
 }
 
@@ -98,8 +105,9 @@ priv fn leave(p: Party) needs { std.os.Libc } {
 }
 
 test "TestConnect" {
-    provide { std.os.Libc, noray.sockets.Sys, std.sys.Host } {
+    provide { std.os.EpollSys, std.os.KqueueSys, std.os.Libc, std.sys.HostTelemetry.Live, std.sys.Threads.Live, noray.sockets.Sys, std.sys.Host } {
         let s = started()?
+        defer s.stop()
         let host = joined(mut s)?
         let client = joined(mut s)?
         say(client, "connect ${host.oid}\n")
@@ -111,7 +119,6 @@ test "TestConnect" {
         assert line(mut s, mut client) == "!q1"
         leave(host)
         leave(client)
-        s.stop()
     }
 }
 
@@ -137,8 +144,9 @@ priv fn fetch(mut s: Server, path: str) -> str
 }
 
 test "TestConnectRelay" {
-    provide { std.os.Libc, noray.sockets.Sys, std.sys.Host } {
+    provide { std.os.EpollSys, std.os.KqueueSys, std.os.Libc, std.sys.HostTelemetry.Live, std.sys.Threads.Live, noray.sockets.Sys, std.sys.Host } {
         let s = started()?
+        defer s.stop()
         let host = joined(mut s)?
         let client = joined(mut s)?
         say(client, "connect-relay ${host.oid}\n")
@@ -157,13 +165,13 @@ test "TestConnectRelay" {
         assert fetch(mut s, "/")?.starts_with("HTTP/1.1 404 ")
         leave(host)
         leave(client)
-        s.stop()
     }
 }
 
 test "TestDisconnectRemovesHosts" {
-    provide { std.os.Libc, noray.sockets.Sys, std.sys.Host } {
+    provide { std.os.EpollSys, std.os.KqueueSys, std.os.Libc, std.sys.HostTelemetry.Live, std.sys.Threads.Live, noray.sockets.Sys, std.sys.Host } {
         let s = started()?
+        defer s.stop()
         let host = joined(mut s)?
         noray.sockets.close(host.tcp)
         for _ in 0..TURNS {
@@ -172,6 +180,5 @@ test "TestDisconnectRemovesHosts" {
         }
         assert s.hosts.len() == 0 && s.metrics.active_hosts == 0
         noray.sockets.close(host.udp)
-        s.stop()
     }
 }

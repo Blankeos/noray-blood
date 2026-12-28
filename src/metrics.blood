@@ -58,6 +58,29 @@ pub struct Metrics {
     pub registrar_repeat: u64 = 0
 }
 
+priv fn Histogram.add(mut h: Histogram, other: Histogram) {
+    for i in 0..h.counts.len() { h.counts[i] += other.counts[i] }
+    h.count += other.count
+    h.sum += other.sum
+}
+
+/// Adds what another thread counted.
+pub fn Metrics.add(mut m: Metrics, other: Metrics) {
+    m.active_hosts += other.active_hosts
+    m.relay_duration.add(other.relay_duration)
+    m.relay_size.add(other.relay_size)
+    m.relay_drop += other.relay_drop
+    // One thread may end a relay that another made, so each one's own count can be below zero.
+    m.relay_count = m.relay_count.wrapping_add(other.relay_count)
+    m.relay_expired += other.relay_expired
+    for i in 0..m.relay_blocked.len() { m.relay_blocked[i] += other.relay_blocked[i] }
+    m.relay_send_error += other.relay_send_error
+    m.relay_held += other.relay_held
+    m.registrar_success += other.registrar_success
+    m.registrar_fail += other.registrar_fail
+    m.registrar_repeat += other.registrar_repeat
+}
+
 /// What the system says about this process. Fields it can't tell are `.None` and left out.
 pub struct Process {
     pub user_seconds: f64

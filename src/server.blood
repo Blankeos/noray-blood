@@ -1,5 +1,5 @@
-/// Noray itself: one thread and one readiness queue for the command server, the registrar, the
-/// relays and the metrics page.
+/// Noray itself: the command server, the registrar and the metrics page on one thread and one
+/// readiness queue, and a [[noray.crew.Crew]] for the relays.
 ///
 /// Each turn waits for sockets that have something, handles each once, closes the connections that
 /// ended, runs the timers that are due, and writes out the log.
@@ -59,7 +59,6 @@ const BACKLOG: i32 = 4096
 /// What a token's number counts; the kind is above it.
 const KIND: u64 = 28
 
-const RELAY: u64 = 0
 const REGISTRAR: u64 = 1
 const COMMANDS: u64 = 2
 const PAGES: u64 = 3
@@ -69,12 +68,14 @@ const SIGNAL: u64 = 6
 
 priv fn token(kind: u64, n: u64) -> std.sys.Token { std.sys.Token { raw: kind << KIND | n } }
 
-pub struct Server {
+pub linear struct Server {
     pub config: noray.config.Config
     pub log: noray.Log
     pub metrics: noray.metrics.Metrics
     pub hosts: noray.hosts.Hosts
-    pub relays: noray.relay.Relays
+    /// The threads that relay, once started.
+    priv crew: Option<noray.crew.Crew> = .None
+    priv key: std.crypto.SipKey
     priv poll: std.sys.Poller
     priv events: Vec<std.sys.PollEvent>
     /// Everything is received into this.
@@ -123,7 +124,7 @@ pub fn Server.new(move config: noray.config.Config, move log: noray.Log) -> Serv
         log: move log,
         metrics: noray.metrics.Metrics {},
         hosts: noray.hosts.Hosts.new(key),
-        relays: noray.relay.Relays.new(key),
+        key,
         poll: move poll,
         events: [],
         buf: Vec.filled(65536, 0),
@@ -175,7 +176,10 @@ priv fn listen(mut poll: std.sys.Poller, at: noray.config.Listen, tag: std.sys.T
 /// Brings everything up in the original's order: the metrics page, relay cleanup, the registrar,
 /// the relay ports, their limits, then the command server.
 pub fn Server.start(mut s: Server)
-    needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll } fails { Failed } {
+    needs {
+        std.os.EpollSys, std.os.KqueueSys, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.HostTelemetry,
+        std.sys.Net, std.sys.Poll, std.sys.Threads, noray.sockets.Sys
+    } fails { Failed } {
     let began = now()
     let relays = "mod:relay"
     s.log.info("noray", "Starting Noray")
@@ -201,24 +205,39 @@ pub fn Server.start(mut s: Server)
     s.log.info("UDPRemoteRegistrar", "Listening on $at")
 
     s.log.info(relays, "Binding ${u.ports.len()} ports for relaying")
-    for port in u.ports { s.bind_relay(port) }
-    s.log.info(relays, "Bound ${s.relays.pool.len()} relay ports")
+    let table = noray.relay.Relays.new(s.key)
+    for port in u.ports {
+        try {
+            if port > 65535 { fail std.os.Errno { code: std.os.EINVAL } }
+            let _ = table.bind(port.to_u16())?
+        } catch {
+            std.os.Errno { code } =>
+                s.log.line(.Warn, relays, [("err", .Text(text_of(code)))], "Failed to bind port $port, ignoring"),
+        }
+    }
+    s.log.info(relays, "Bound ${table.pool.len()} relay ports")
 
     s.log.info(relays, "Limiting relay bandwidth to ${noray.config.format_byte_size(u.max_individual_traffic)}/s and global bandwidth to ${noray.config.format_byte_size(u.max_global_traffic)}/s")
     s.log.info(relays, "Blocking relay traffic after ${noray.config.format_duration(u.max_lifetime_duration)} or ${noray.config.format_byte_size(u.max_lifetime_traffic)}")
-    s.relays.limits = noray.relay.Limits {
+    table.limits = noray.relay.Limits {
         individual: u.max_individual_traffic,
         interval: u.traffic_interval,
-        global: noray.relay.Limiter.new(u.max_global_traffic, u.traffic_interval, now().to_f64() / 1.0e9),
+        global: noray.relay.Limiter.new(u.max_global_traffic, u.traffic_interval, noray.sockets.now().to_f64() / 1.0e9),
         lifetime: u.max_lifetime_duration,
         traffic: u.max_lifetime_traffic,
     }
     s.log.info(relays, "Applying dynamic relaying")
-    s.relays.dynamic = true
+    table.dynamic = true
     if u.wait_for_peer {
         s.log.info(relays, "Relaying to an address only once it has sent to the sender's relay")
-        s.relays.wait_for_peer = true
+        table.wait_for_peers()
     }
+
+    let size = noray.crew.size_here()
+    let crew = noray.crew.Crew.start(move table, s.log, size) catch {
+        std.os.Errno { code } => fail Failed { why: "relay threads: ${text_of(code)}" }
+    }
+    if move std.mem.replace(mut s.crew, .Some(move crew)) is .Some(old) { old.stop() }
 
     s.log.info("noray", "Starting TCP server")
     s.commands = listen(mut s.poll, s.config.socket, token(COMMANDS, 0)) catch {
@@ -232,24 +251,6 @@ pub fn Server.start(mut s: Server)
 priv fn Server.cleanup_every(s: Server) -> i64 {
     let ns = s.config.udp_relay.cleanup_interval * 1.0e9
     if ns < 1.0e6 { 1_000_000 } else if ns > 1.0e18 { 1_000_000_000_000_000_000 } else { ns.to_i64() }
-}
-
-/// Binds one relay port. A port that can't be bound is left out, with a warning.
-priv fn Server.bind_relay(mut s: Server, port: u32) needs { std.os.Libc, std.sys.Clock, std.sys.Poll } {
-    let why = try {
-        if port > 65535 { fail std.os.Errno { code: std.os.EINVAL } }
-        let socket = s.relays.pool.bind(port.to_u16())?
-        let fd = s.relays.pool.sockets[socket.to_u64()].fd
-        let tag = token(RELAY, socket.to_u64())
-        std.sys.Poll.register(mut s.poll, fd, tag, std.sys.Interest.of(.Readable)) catch {
-            _ => {
-                s.relays.pool.unbind(port.to_u16())
-                fail std.os.Errno { code: std.os.ENOMEM }
-            }
-        }
-        return
-    } catch { std.os.Errno { code } => text_of(code) }
-    s.log.line(.Warn, "mod:relay", [("err", .Text(move why))], "Failed to bind port $port, ignoring")
 }
 
 /// The bound command port.
@@ -285,7 +286,6 @@ pub fn Server.turn(mut s: Server, most: i64)
         let e = events[i]
         let n = e.token.raw & (1 << KIND) - 1
         match e.token.raw >> KIND {
-            RELAY => s.relay_ready(n),
             CLIENT => s.client_ready(n.to_u32(), e),
             REGISTRAR => s.registrar_ready(),
             COMMANDS => s.accept_clients(),
@@ -307,11 +307,11 @@ priv fn Server.next_timer(s: Server) -> i64 {
     at
 }
 
-priv fn Server.run_timers(mut s: Server) needs { std.os.Libc, std.sys.Clock, std.sys.Poll } {
+priv fn Server.run_timers(mut s: Server) needs { std.os.Libc, std.sys.Clock, std.sys.Poll, noray.sockets.Sys } {
     let t = now()
     if t >= s.cleanup_at {
         s.cleanup_at = t + s.cleanup_every()
-        let freed = s.relays.cleanup(mut s.metrics, s.config.udp_relay.timeout, t)
+        let freed = noray.crew.cleanup(s.crew, mut s.metrics, s.config.udp_relay.timeout, noray.sockets.now())
         if freed > 0 { s.log.line(.Debug, "mod:relay", [], "Freed $freed expired relays") }
     }
     if s.accept_at != 0 && t >= s.accept_at {
@@ -330,29 +330,7 @@ priv fn Server.run_timers(mut s: Server) needs { std.os.Libc, std.sys.Clock, std
 }
 
 /// Writes the log to standard output.
-pub fn Server.flush_log(mut s: Server) needs { std.os.Libc } {
-    let at: u64 = 0
-    let len = s.log.out.len()
-    while at < len {
-        let sent = std.os.Libc.write(1, s.log.out.view_range(at, len)) catch {
-            std.os.Errno { code } => {
-                if code == std.os.EINTR { continue }
-                // Standard output is full or gone. Relaying matters more than the log.
-                break
-            }
-        }
-        at += sent.to_u64()
-    }
-    s.log.out.clear()
-}
-
-/// Relays the datagram that waits on a relay port. If there are more, the queue says so again.
-priv fn Server.relay_ready(mut s: Server, socket: u64) needs { std.sys.Clock, noray.sockets.Sys } {
-    let at = s.relays.pool.sockets[socket]
-    let .Some(d) = noray.sockets.receive(at.fd, mut s.buf) else { return }
-    if !at.listening { return }
-    let _ = s.relays.relay(mut s.metrics, mut s.log, s.buf[..d.len], d.from, .Some(socket.to_u32()))
-}
+pub fn Server.flush_log(mut s: Server) needs { noray.sockets.Sys } { noray.crew.flush(s.crew, mut s.log) }
 
 priv fn Server.registrar_ready(mut s: Server) needs { std.sys.Clock, noray.sockets.Sys } {
     let .Some(d) = noray.sockets.receive(s.registrar, mut s.buf) else { return }
@@ -613,16 +591,15 @@ priv fn Server.connect_relay(mut s: Server, n: u32, c: noray.trimsock.Command)
     }
 }
 
-/// The relay port for a host's address, with a new relay if it has none or the old one expired.
-priv fn Server.relay_port(mut s: Server, record: u32) -> u16 needs { std.sys.Clock } fails { Failed } {
+/// The relay port for a host's address.
+priv fn Server.relay_port(mut s: Server, record: u32) -> u16 needs { noray.sockets.Sys } fails { Failed } {
     // The original's own words, from reading a field of nothing.
     let .Some(addr) = s.addr_of(record) else {
         fail Failed { why: "TypeError: Cannot read properties of undefined (reading 'address')" }
     }
-    let relay = s.relays.create(mut s.metrics, addr, now()) catch {
+    noray.crew.port_for(s.crew, mut s.metrics, addr, noray.sockets.now()) catch {
         noray.relay.NoFreePort {} => fail Failed { why: noray.relay.NO_FREE_PORT }
     }
-    s.relays.at(relay).port
 }
 
 priv fn Server.accept_visitors(mut s: Server) needs { std.os.Libc, std.sys.Clock, std.sys.Poll } {
@@ -705,7 +682,10 @@ priv fn Server.visitor_ready(mut s: Server, i: u64, e: std.sys.PollEvent)
                 if r.target == "/metrics" {
                     let page = std.bytes.Bytes.new()
                     noray.process.read(s.started).write(mut page)
-                    s.metrics.write(mut page)
+                    let all = noray.metrics.Metrics {}
+                    all.add(s.metrics)
+                    if s.crew is .Some(c) { c.count(mut all) }
+                    all.write(mut page)
                     noray.http.respond(mut s.visitors[i].pending, "200 OK", "text/plain; version=0.0.4; charset=utf-8",
                         page.view_of(), r.head_only, r.keep_alive)
                 } else {
@@ -718,7 +698,8 @@ priv fn Server.visitor_ready(mut s: Server, i: u64, e: std.sys.PollEvent)
 }
 
 /// Closes everything, in the original's order.
-pub fn Server.stop(mut s: Server) needs { std.os.Libc, std.sys.Clock, std.sys.Poll } {
+pub fn Server.stop(move s: Server)
+    needs { std.os.EpollSys, std.os.KqueueSys, std.os.Libc, std.sys.Clock, std.sys.Poll, noray.sockets.Sys } {
     let relays = "mod:relay"
     s.log.info("noray", "Shutting down")
     if s.commands >= 0 { s.drop_fd(s.commands) }
@@ -735,8 +716,14 @@ pub fn Server.stop(mut s: Server) needs { std.os.Libc, std.sys.Clock, std.sys.Po
     s.log.info(relays, "Closing UDP remote registrar socket")
     if s.registrar >= 0 { s.drop_fd(s.registrar) }
     s.log.info(relays, "Closing socket pool")
-    s.relays.pool.clear()
     s.log.info(relays, "Closing relay handler")
     let _ = try std.sys.Poll.close(mut s.poll)
     s.flush_log()
+    s.abandon()
+}
+
+/// Stops relaying, and forgets the rest.
+pub fn Server.abandon(move s: Server) needs { std.os.EpollSys, std.os.KqueueSys, std.os.Libc, noray.sockets.Sys } {
+    let Server { crew, .. } = move s
+    if move crew is .Some(c) { c.stop() }
 }
