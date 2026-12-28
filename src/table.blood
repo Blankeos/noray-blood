@@ -1,0 +1,100 @@
+/// Which relay an address has. Many threads look things up while one, at a time, changes it.
+///
+/// Every slot is one word with the whole answer in it, so a reader sees either all of an entry or
+/// none of it. While an entry is being taken out, others may be out of reach for a moment: a reader
+/// that finds nothing and cares has to look again when nobody can be changing the table.
+namespace noray.table
+
+/// Open addressing with linear probing, never more than half full.
+pub struct Table {
+    /// The address in the high 48 bits and the record in the low 16; 0 is an empty slot.
+    priv slots: Vec<std.sync.Atomic<u64>>
+    /// The hash is keyed: anyone can send from an address of their choosing.
+    priv key: std.crypto.SipKey
+}
+
+pub fn Table.new(key: std.crypto.SipKey) -> Table { Table { slots: Vec.zeroed_atomic_u64(16), key } }
+
+/// Makes room for `n` entries. Not while other threads use it.
+pub fn Table.fit(mut t: Table, n: u64) {
+    let size = t.slots.len()
+    while size < n * 2 { size *= 2 }
+    if size == t.slots.len() { return }
+    let old = std.mem.replace(mut t.slots, Vec.zeroed_atomic_u64(size))
+    for i in 0..old.len() {
+        let w = old[i].load(.Relaxed)
+        if w != 0 { t.put(w) }
+    }
+}
+
+priv fn Table.home(t: Table, addr: u64) -> u64 { t.key.hash13_le(addr, 8) & t.slots.len() - 1 }
+
+pub fn Table.find(t: Table, addr: noray.Addr) -> Option<u32> {
+    let mask = t.slots.len() - 1
+    let at = t.home(addr.bits)
+    // Bounded, because entries may move while this walks along them.
+    for _ in 0..=mask {
+        let w = t.slots[at].load(.Acquire)
+        if w == 0 { return .None }
+        if w >> 16 == addr.bits { return .Some((w & 0xffff).to_u32()) }
+        at = at + 1 & mask
+    }
+    .None
+}
+
+priv fn Table.put(t: Table, word: u64) {
+    let mask = t.slots.len() - 1
+    let at = t.home(word >> 16)
+    while t.slots[at].load(.Relaxed) != 0 { at = at + 1 & mask }
+    t.slots[at].store(word, .Release)
+}
+
+/// Adds an address that isn't in the table yet. `record` is below 65536.
+pub fn Table.add(t: Table, addr: noray.Addr, record: u32) { t.put(addr.bits << 16 | record.to_u64()) }
+
+/// Takes an address out, and closes the gap so later ones stay reachable.
+pub fn Table.remove(t: Table, addr: noray.Addr) {
+    let mask = t.slots.len() - 1
+    let gap = t.home(addr.bits)
+    loop {
+        let w = t.slots[gap].load(.Relaxed)
+        if w == 0 { return }
+        if w >> 16 == addr.bits { break }
+        gap = gap + 1 & mask
+    }
+    let at = gap
+    loop {
+        at = at + 1 & mask
+        let w = t.slots[at].load(.Relaxed)
+        if w == 0 { break }
+        // An entry may move into the gap unless its own place lies after the gap.
+        let home = t.home(w >> 16)
+        if (at.wrapping_sub(home) & mask) >= (at.wrapping_sub(gap) & mask) {
+            t.slots[gap].store(w, .Release)
+            gap = at
+        }
+    }
+    t.slots[gap].store(0, .Release)
+}
+
+test "the table agrees with a map" {
+    let table = Table.new(std.crypto.SipKey.from_bytes([3; 16]))
+    table.fit(20)
+    let map: Map<u32, u32> = Map.new()
+    let dice: u32 = 1
+    for step in 0..4000u32 {
+        dice = dice.wrapping_mul(1_103_515_245).wrapping_add(12_345)
+        let n = (dice >> 16) % 40
+        let addr = noray.Addr.of(n, 9)
+        if map.contains(n) {
+            table.remove(addr)
+            map.remove(n)
+        } else if map.len() < 20 {
+            table.add(addr, step)
+            map.insert(n, step)
+        }
+        for r in 0..40u32 { assert table.find(noray.Addr.of(r, 9)) == (try map.get(r)).ok() }
+    }
+    table.fit(500)
+    for r in 0..40u32 { assert table.find(noray.Addr.of(r, 9)) == (try map.get(r)).ok() }
+}
