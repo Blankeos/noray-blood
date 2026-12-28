@@ -271,7 +271,16 @@ pub fn Server.turn(mut s: Server, most: i64)
     needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random, noray.sockets.Sys } {
     let wait = std.num.min(s.next_timer() - now(), most)
     let events = std.mem.take(mut s.events)
-    let count = std.sys.Poll.wait(mut s.poll, mut events, .Some(std.num.max(wait, 0).to_u64())) catch { _ => 0 }
+    let count = std.sys.Poll.wait(mut s.poll, mut events, .Some(std.num.max(wait, 0).to_u64())) catch {
+        e => {
+            if !e.is_interrupted() {
+                s.log.line(.Error, "noray", [("err", .Text(e.kind.message()))], "Waiting for events failed")
+                // Rather slow than spinning on an error that stays.
+                std.sys.Clock.sleep(std.time.Duration { ns: ACCEPT_PAUSE })
+            }
+            0
+        }
+    }
     for i in 0..count {
         let e = events[i]
         let n = e.token.raw & (1 << KIND) - 1
@@ -542,6 +551,7 @@ priv fn Server.register_host(mut s: Server, n: u32)
 }
 
 /// The two sides of a `connect` or `connect-relay`, as record numbers.
+@derive(Copy)
 priv struct Sides {
     host: u32
     client: Option<u32>

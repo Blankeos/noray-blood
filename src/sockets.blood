@@ -71,6 +71,7 @@ pub fn send_to(fd: i32, bytes: [u8], to: noray.Addr) -> bool needs { Sys } {
 }
 
 /// What one read or write on a connection did.
+@derive(Copy)
 pub enum Moved {
     Bytes(u64)
     /// Nothing now; the event loop says when to try again.

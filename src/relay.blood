@@ -118,6 +118,7 @@ priv fn reason_text(r: noray.metrics.Reason) -> str {
     }
 }
 
+@derive(Copy)
 pub struct NoFreePort {}
 
 /// A bound relay port.
@@ -146,11 +147,11 @@ pub fn Pool.new() -> Pool { Pool { sockets: [], free: [], by_port: Map.new() } }
 /// Binds `port` on every address and answers the socket's number; port 0 picks a free one.
 pub fn Pool.bind(mut p: Pool, port: u16) -> u32 needs { std.os.Libc } fails { std.os.Errno } {
     let fd = noray.sockets.bind_udp(noray.Addr.of(0, port))?
-    let port = if port == 0 { noray.sockets.port_of(fd) } else { port }
+    let bound = if port == 0 { noray.sockets.port_of(fd) } else { port }
     let socket = p.sockets.len().to_u32()
-    p.sockets.push(Socket { fd, port })
+    p.sockets.push(Socket { fd, port: bound })
     p.free.push(socket)
-    p.by_port.insert(port, socket)
+    p.by_port.insert(bound, socket)
     socket
 }
 
