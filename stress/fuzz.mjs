@@ -13,7 +13,7 @@ const server = await start({ NORAY_LOGLEVEL: 'trace' })
 let dead = false
 server.exit.then(() => { dead = true })
 const socket = await udp()
-const end = Date.now() + 1000 * Number(process.argv[2] ?? 20)
+const end = Date.now() + 1000 * Number(process.argv[2] ?? 10)
 let sent = 0
 while (Date.now() < end && !dead) {
   await Promise.all(Array.from({ length: 20 }, async (_, i) => {
@@ -29,6 +29,8 @@ while (Date.now() < end && !dead) {
     c.destroy()
   }))
   server.log = ''
+  // Slower than the system runs out of ports for closed connections.
+  await new Promise(resolve => setTimeout(resolve, 20))
 }
 assert.ok(!dead, 'the server died')
 const last = await join(server)

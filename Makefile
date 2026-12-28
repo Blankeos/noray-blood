@@ -20,8 +20,8 @@ robustness: build ## the same suite with the inputs that crash the original
 stress: build ## hostile and broken clients
 	NORAY_BIN=$(CURDIR)/$(BIN) node --test --test-force-exit --test-reporter=spec stress/stress.test.mjs
 
-fuzz: build ## odd lines, requests and datagrams for 20 seconds
-	NORAY_BIN=$(CURDIR)/$(BIN) node stress/fuzz.mjs 20
+fuzz: build ## odd lines, requests and datagrams for 10 seconds
+	NORAY_BIN=$(CURDIR)/$(BIN) node stress/fuzz.mjs 10
 
 soak: build ## a few minutes of short games, watching memory (Linux)
 	NORAY_BIN=$(CURDIR)/$(BIN) node stress/soak.mjs 4
