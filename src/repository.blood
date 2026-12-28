@@ -1,0 +1,102 @@
+/// A store of items by the text id each one carries, in the order they were added, like the
+/// original `src/repository.mjs`. Items stay at one record number for as long as they are stored.
+namespace noray.repository
+
+pub trait Keyed {
+    fn id(x: Self) -> view str;
+}
+
+pub struct IdInUse {
+    pub id: str
+}
+
+pub struct UnknownItem {
+    pub id: str
+}
+
+priv struct Row<T> {
+    /// Counts up with every item added, so rows can be listed in order.
+    order: u64
+    item: Option<T>
+}
+
+pub struct Repository<T> {
+    priv rows: Vec<Row<T>>
+    priv free: Vec<u32>
+    priv ids: noray.index.Index
+    priv key: std.crypto.SipKey
+    priv added: u64
+}
+
+pub fn Repository.new<T: Keyed + std.Storable>(key: std.crypto.SipKey) -> Repository<T> {
+    Repository { rows: [], free: [], ids: noray.index.Index.new(), key, added: 0 }
+}
+
+priv fn hash_of(key: std.crypto.SipKey, id: str) -> u32 { key.hash13(id).to_u32() }
+
+pub fn Repository.len<T: Keyed + std.Storable>(r: Repository<T>) -> u64 { r.ids.len() }
+
+/// The record number of the item with `id`.
+pub fn Repository.find<T: Keyed + std.Storable>(r: Repository<T>, id: str) -> Option<u32> {
+    r.ids.find(hash_of(r.key, id)) { n => r.rows[n.to_u64()].item is .Some(x) && x.id() == id }
+}
+
+pub fn Repository.has<T: Keyed + std.Storable>(r: Repository<T>, id: str) -> bool { r.find(id).is_some() }
+
+/// The item at a record number, or `.None` once it was removed.
+pub fn Repository.at<T: Keyed + std.Storable>(r: Repository<T>, record: u32) -> Option<view T> {
+    if record.to_u64() >= r.rows.len() { return .None }
+    match r.rows[record.to_u64()].item {
+        .Some(x) => .Some(x),
+        .None => .None,
+    }
+}
+
+/// Changes the item at `record` in place; its id must stay the same.
+pub fn Repository.edit<T: Keyed + std.Storable>(mut r: Repository<T>, record: u32, change: (mut T) -> ()) {
+    match move std.mem.take(mut r.rows[record.to_u64()].item) {
+        .Some(x) => {
+            change(mut x)
+            r.rows[record.to_u64()].item = .Some(move x)
+        }
+        .None => {}
+    }
+}
+
+/// Stores `item` and answers its record number.
+pub fn Repository.add<T: Keyed + std.Storable>(mut r: Repository<T>, move item: T) -> u32 fails { IdInUse } {
+    let id = item.id().to_owned()
+    let hash = hash_of(r.key, id)
+    if r.has(id) { fail IdInUse { id } }
+    let row = Row { order: r.added, item: Option.Some(move item) }
+    r.added += 1
+    let record = r.free.pop() ?? r.rows.len().to_u32()
+    if record.to_u64() == r.rows.len() { r.rows.push(move row) } else { r.rows[record.to_u64()] = move row }
+    r.ids.add(hash, record)
+    record
+}
+
+/// Replaces the stored item that has the same id.
+pub fn Repository.update<T: Keyed + std.Storable>(mut r: Repository<T>, move item: T) fails { UnknownItem } {
+    let id = item.id().to_owned()
+    let .Some(record) = r.find(id) else { fail UnknownItem { id } }
+    r.rows[record.to_u64()].item = .Some(move item)
+}
+
+/// Takes the item with `id` out, or answers `.None` if there is none.
+pub fn Repository.remove<T: Keyed + std.Storable>(mut r: Repository<T>, id: str) -> Option<T> {
+    let .Some(record) = r.find(id) else { return .None }
+    r.ids.remove(hash_of(r.key, id), record)
+    r.free.push(record)
+    std.mem.take(mut r.rows[record.to_u64()].item)
+}
+
+/// The record numbers of every item, oldest first.
+pub fn Repository.list<T: Keyed + std.Storable>(r: Repository<T>) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for i in 0..r.rows.len() {
+        if r.rows[i].item.is_some() { all.push(i.to_u32()) }
+    }
+    all.sort_by_key { n => r.rows[n.to_u64()].order }
+    all
+}

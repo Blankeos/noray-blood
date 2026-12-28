@@ -1,0 +1,64 @@
+/// Ported from `test/spec/repository.test.mjs`, by way of noray-go's `repository_test.go`.
+namespace noray.repository
+
+priv struct Item {
+    id: str
+    value: str
+}
+
+impl Keyed for Item {
+    fn id(x: Item) -> view str { x.id }
+}
+
+priv fn items() -> Repository<Item> { Repository.new(std.crypto.SipKey.from_bytes([7; 16])) }
+
+priv fn item(id: str, value: str) -> Item { Item { id: id.clone(), value: value.clone() } }
+
+test "TestAdd" {
+    let r = items()
+    let at = r.add(item("0", "foo"))?
+    assert r.at(at) is .Some(x) && x.value == "foo"
+    assert r.list().len() == 1
+    assert (try r.add(item("0", "bar"))) is .Err(e) && e.id == "0"
+}
+
+test "TestUpdate" {
+    let r = items()
+    let at = r.add(item("0", "foo"))?
+    r.update(item("0", "bar"))?
+    assert r.at(at) is .Some(x) && x.value == "bar"
+    let empty = items()
+    assert (try empty.update(item("0", "bar"))) is .Err(e) && e.id == "0"
+}
+
+test "TestFindHasList" {
+    let r = items()
+    assert r.list().is_empty()
+    let a = r.add(item("0", "foo"))?
+    let b = r.add(item("1", "bar"))?
+    assert r.find("0") == .Some(a)
+    assert r.find("7") == .None
+    assert r.has("0") && !r.has("7")
+    assert r.has(item("1", "bar").id()) && !r.has(item("9", "").id())
+    assert r.list() == [a, b]
+}
+
+test "TestRemove" {
+    let r = items()
+    let _ = r.add(item("0", "foo"))?
+    assert r.remove("0").is_some() && r.list().is_empty()
+    assert r.remove("0").is_none()
+    let _ = r.add(item("0", "foo"))?
+    assert r.remove(item("0", "foo").id()).is_some() && r.remove(item("0", "foo").id()).is_none()
+}
+
+test "items keep their order when a record is used again" {
+    let r = items()
+    let a = r.add(item("a", ""))?
+    let b = r.add(item("b", ""))?
+    let _ = r.remove("a")
+    let c = r.add(item("c", ""))?
+    assert c == a
+    assert r.list() == [b, c]
+    assert r.len() == 2
+}
