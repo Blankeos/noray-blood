@@ -8,6 +8,15 @@ on:
       repeats:
         description: Runs of every scenario
         default: "5"
+      scenarios:
+        description: Which scenarios
+        default: all
+      servers:
+        description: Which servers ("before" is noray-blood at the commit below)
+        default: node bun go blood
+      before:
+        description: A noray-blood commit to compare with
+        default: main
 
 permissions:
   contents: read
@@ -17,7 +26,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
-      IMPLS: node bun go blood
+      IMPLS: ${{ inputs.servers }}
+      NORAY_BEFORE_SRC: ${{ github.workspace }}/ref/before
+      SCENARIOS: ${{ inputs.scenarios }}
       REPEATS: ${{ inputs.repeats }}
       NORAY_NODE_SRC: ${{ github.workspace }}/ref/node
       NORAY_BUN_SRC: ${{ github.workspace }}/ref/bun
@@ -30,12 +41,17 @@ jobs:
         with: { repository: foxssake/noray, ref: 1edf616a60808892cfb4e87aea38707d18d7cba6, path: ref/bun }
       - uses: actions/checkout@v7
         with: { repository: Blankeos/noray-go, ref: 1a6338681bfc6fb5c468749bb7392d1ef818dc22, path: ref/go }
+      - uses: actions/checkout@v7
+        with: { ref: "${{ inputs.before }}", path: ref/before }
       - run: |
           { uname -r; docker version -f '{{.Server.Version}}'; lscpu | grep -E 'Model name|^CPU\(s\)'; free -h | sed -n 2p; } | tee machine.txt
           sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
       - run: |
           mkdir -p bench/results && rm -f bench/results/* && cp machine.txt bench/results/
-          bench/run.sh all
+          for scenario in $SCENARIOS; do
+            bench/run.sh "$scenario"
+            export SKIP_BUILD=1
+          done
       - if: always()
         run: cat bench/results/summary.md >> "$GITHUB_STEP_SUMMARY"
       - if: always()

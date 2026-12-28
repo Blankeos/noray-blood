@@ -7,7 +7,8 @@
 #   NORAY_NODE_SRC=/path/to/foxssake/noray NORAY_GO_SRC=/path/to/noray-go \
 #     bench/run.sh [all|images|idle|hosts|relay|sweep|cores|limits|report]
 #
-#   IMPLS     which servers, default "node go blood"; "bun" needs NORAY_BUN_SRC
+#   IMPLS     which servers, default "node go blood"; "bun" needs NORAY_BUN_SRC,
+#             "before" (an older noray-blood) needs NORAY_BEFORE_SRC
 #   REPEATS   runs of every scenario, default 3; the order rotates
 #   MAX_LOAD  waits for the host's 1-minute load average to drop below this
 #   LOCK      a file to hold during each measurement, for a shared machine
@@ -44,6 +45,7 @@ build() {
         blood) docker build --load -q -t noray-blood:bench . ;;
         go) docker build --load -q -t noray-go:bench "${NORAY_GO_SRC:?set NORAY_GO_SRC to a noray-go checkout}" ;;
         node) docker build --load -q -f bench/node/Dockerfile -t noray-node:bench "${NORAY_NODE_SRC:?set NORAY_NODE_SRC to noray 1.5.1}" ;;
+        before) docker build --load -q -t noray-before:bench "${NORAY_BEFORE_SRC:?set NORAY_BEFORE_SRC to another checkout of noray-blood}" ;;
         bun) docker build --load -q -t noray-bun:bench "${NORAY_BUN_SRC:?set NORAY_BUN_SRC to noray 1.5.7}" ;;
       esac >/dev/null
     done
