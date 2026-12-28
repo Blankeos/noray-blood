@@ -1,0 +1,61 @@
+/// Ported from noray-go's `ids_test.go`: a `Test...` title is the name of the Go test it ports.
+namespace noray.ids
+
+test "TestNanoID" {
+    provide { std.sys.Random.Live } {
+        let e = Entropy.new()
+        let alphabet = noray.config.URL_ALPHABET
+        for size in [4u64, 21, 128] {
+            let maker: Maker = .Nano { alphabet: alphabet.clone(), size }
+            let seen: Set<str> = Set.new()
+            for _ in 0..200 {
+                let id = maker.make(mut e)?
+                assert id.len() == size
+                for c in id.chars() {
+                    let letter = ""
+                    letter.push_char(c)
+                    assert alphabet.contains(letter)
+                }
+                seen.insert(move id)
+            }
+            if size >= 21 { assert seen.len() == 200 }
+        }
+        // small, odd alphabets work and all their letters are used evenly
+        let abc: Maker = .Nano { alphabet: "abc", size: 3000 }
+        let id = abc.make(mut e)?
+        for letter in ["a", "b", "c"] {
+            assert id.split(letter).len() - 1 >= 800
+        }
+    }
+}
+
+test "TestWordID" {
+    provide { std.sys.Random.Live } {
+        let e = Entropy.new()
+        let maker: Maker = .Words { count: 3 }
+        let id = maker.make(mut e)?
+        let capitals: u64 = 0
+        for c in id.chars() {
+            if c >= 'A' && c <= 'Z' { capitals += 1 }
+        }
+        assert capitals >= 3
+        assert WORDS.len() == 2638
+    }
+}
+
+test "an empty alphabet or size gives an empty id" {
+    provide { std.sys.Random.Live } {
+        let e = Entropy.new()
+        let none: Maker = .Nano { alphabet: "", size: 21 }
+        let zero: Maker = .Nano { alphabet: "abc", size: 0 }
+        assert none.make(mut e)? == "" && zero.make(mut e)? == ""
+    }
+}
+
+test "every byte value stays inside the alphabet" {
+    provide { std.sys.Random.Fixed } {
+        let e = Entropy.new()
+        let one: Maker = .Nano { alphabet: "x", size: 5 }
+        assert one.make(mut e)? == "xxxxx"
+    }
+}
