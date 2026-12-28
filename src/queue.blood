@@ -1,0 +1,118 @@
+/// A readiness queue that several threads wait on together: epoll on Linux, kqueue on macOS.
+///
+/// It is edge-triggered. A socket that gets something is handed to one waiting thread, once, and
+/// not again until more arrives; so whoever takes it must read until it is empty.
+/// `std.sys.Poll` belongs to a single thread, which is why the relays have their own.
+namespace noray.queue
+
+@derive(Copy)
+pub struct Queue {
+    priv fd: i32
+    /// Linux only: an `eventfd` that, once written, keeps every wait from blocking.
+    priv bell: i32
+}
+
+/// How many sockets one wait can answer. More would keep one thread busy with what others could do.
+pub const MOST: u64 = 64
+
+/// The tag that says the queue was stopped.
+pub const STOPPED: u32 = 0xffff_ffff
+
+/// `EFD_CLOEXEC | EFD_NONBLOCK`
+const BELL_FLAGS: i32 = 0x80800
+
+const NOTE_TRIGGER: u32 = 0x0100_0000
+
+pub fn Queue.open() -> Queue needs { noray.sockets.Sys, std.os.EpollSys, std.os.KqueueSys } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        let q = Queue { fd: std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)?, bell: -1 }
+        q.bell = std.os.EpollSys.eventfd(0, BELL_FLAGS) catch {
+            std.os.Errno { code } => {
+                let _ = try noray.sockets.Sys.close(q.fd)
+                fail std.os.Errno { code }
+            }
+        }
+        q
+    } else {
+        Queue { fd: std.os.KqueueSys.kqueue()?, bell: -1 }
+    }
+}
+
+/// Watches `fd`, and calls it `tag` from then on. Closing `fd` ends that.
+pub fn Queue.add(q: Queue, fd: i32, tag: u32) needs { std.os.EpollSys, std.os.KqueueSys } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        epoll_add(q.fd, fd, std.os.EPOLLIN | std.os.EPOLLET, tag)?
+    } else {
+        let flags = std.os.EV_ADD | std.os.EV_CLEAR
+        kqueue_change(q.fd, std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_READ, flags, tag.to_u64()))?
+    }
+}
+
+/// Puts the tags of sockets that have something in `ready`, and answers how many. If none do, it
+/// waits for one unless `block` is `false`; the answer can still be 0 when the wait was cut short.
+pub fn Queue.wait(q: Queue, mut ready: [u32; 64], block: bool) -> u64 needs { std.os.EpollSys, std.os.KqueueSys } {
+    if std.os.target() is .Linux {
+        let events = std.os.EpollEvents { words: [0; 256] }
+        let n = std.os.EpollSys.epoll_wait(q.fd, mut events, MOST.to_i32(), if block { -1 } else { 0 }) catch { std.os.Errno { code: _ } => 0 }
+        let layout = std.os.epoll_layout(std.os.host_cpu())
+        for i in 0..n.to_u64() { ready[i] = std.os.ep_event_data(events, layout, i).to_u32() }
+        n.to_u64()
+    } else {
+        let at_once: Option<std.os.Timespec> = if block { .None } else { .Some(std.os.Timespec { sec: 0, nsec: 0 }) }
+        let events = std.os.KeventBatch64 { items: [std.os.Kevent64.zero(); 64] }
+        let n = std.os.KqueueSys.kevent64_64(q.fd, .None, 0, mut events, MOST.to_i32(), 0, at_once) catch {
+            std.os.Errno { code: _ } => 0
+        }
+        for i in 0..n.to_u64() { ready[i] = events.items[i].udata.to_u32() }
+        n.to_u64()
+    }
+}
+
+/// Has every wait, now and later, answer [[STOPPED]].
+pub fn Queue.stop(q: Queue) needs { std.os.EpollSys, std.os.KqueueSys } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        let _ = std.os.EpollSys.eventfd_write(q.bell, std.os.EventFdBuf { value: 1 }, 8)?
+        // Not edge-triggered, and nobody reads it: it stays ready for all of them.
+        epoll_add(q.fd, q.bell, std.os.EPOLLIN, STOPPED)?
+    } else {
+        let e = std.os.Kevent64.change(0, std.os.EVFILT_USER, std.os.EV_ADD, STOPPED.to_u64())
+        kqueue_change(q.fd, e)?
+        kqueue_change(q.fd, std.os.Kevent64 { flags: 0, fflags: NOTE_TRIGGER, ..e })?
+    }
+}
+
+pub fn Queue.close(q: Queue) needs { noray.sockets.Sys } {
+    if q.bell >= 0 { let _ = try noray.sockets.Sys.close(q.bell) }
+    let _ = try noray.sockets.Sys.close(q.fd)
+}
+
+priv fn epoll_add(ep: i32, fd: i32, events: u32, tag: u32) needs { std.os.EpollSys } fails { std.os.Errno } {
+    let entry = std.os.ep_entry_for(std.os.host_cpu(), events, tag.to_u64())
+    let _ = std.os.EpollSys.epoll_ctl(ep, std.os.EPOLL_CTL_ADD, fd, entry)?
+}
+
+priv fn kqueue_change(kq: i32, change: std.os.Kevent64) needs { std.os.KqueueSys } fails { std.os.Errno } {
+    let unused = std.os.Kevent64.zero()
+    let _ = std.os.KqueueSys.kevent64_one(kq, change, 1, mut unused, 0, 0, .None)?
+}
+
+test "a socket is handed out once for what arrived" {
+    provide { std.os.Libc, std.os.EpollSys, std.os.KqueueSys, noray.sockets.Sys } {
+        let home = 0x7f00_0001u32
+        let q = Queue.open()?
+        defer q.close()
+        let a = noray.sockets.bind_udp(noray.Addr.of(home, 0))?
+        defer noray.sockets.close(a)
+        let b = noray.sockets.bind_udp(noray.Addr.of(home, 0))?
+        defer noray.sockets.close(b)
+        q.add(a, 7)?
+        q.add(b, 8)?
+        let ready: [u32; 64] = [0; 64]
+        assert q.wait(mut ready, false) == 0
+        assert noray.sockets.send_to(a, "x", noray.Addr.of(home, noray.sockets.port_of(b)))
+        assert q.wait(mut ready, true) == 1 && ready[0] == 8
+        // still unread, but not new: only the bell is left to answer
+        q.stop()?
+        for _ in 0..3 { assert q.wait(mut ready, true) == 1 && ready[0] == STOPPED }
+    }
+}
