@@ -12,7 +12,9 @@ The method and the load generator are [noray-go's](https://github.com/Blankeos/n
 - **Settings.** Relay scenarios raise the bandwidth limits so that they never interfere, and use ports 46000-50999. Idle, startup and "limits" use the defaults.
 - **Startup** is from the container's `StartedAt` to the first accepted connection, polled every millisecond, so it includes Docker's own work.
 - **Capacity**: 50 rooms, the rate raised step by step with 8-second windows; the result is the highest step with at most 1% loss.
+- **Two CPUs**: the same sweep with `--cpus=2`, because this server has one thread and the others can use more.
 - **Repeats.** The servers take turns within a run and a different one goes first each time. Tables show medians with the lowest and highest run.
+- **Failed starts.** noray 1.5.7 on Bun sometimes exits while starting (`EADDRINUSE`). It is started again and the failure is recorded in `starts.txt`; the other servers have not done this.
 
 ## Reading the numbers
 
