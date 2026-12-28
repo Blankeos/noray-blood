@@ -1,5 +1,5 @@
-# The benchmark on a quiet Linux machine, started by hand. Every scenario runs
-# all servers in turn on one runner, so compare within a scenario.
+# The benchmark on a quiet Linux machine, started by hand. Everything runs on
+# one runner, because the next one may have another processor.
 name: Benchmark
 
 on:
@@ -14,13 +14,8 @@ permissions:
 
 jobs:
   bench:
-    strategy:
-      fail-fast: false
-      matrix:
-        scenario: [images idle, hosts, relay, sweep, cores, limits]
-    name: ${{ matrix.scenario }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 350
     env:
       IMPLS: node bun go blood
       REPEATS: ${{ inputs.repeats }}
@@ -39,18 +34,12 @@ jobs:
           { uname -r; docker version -f '{{.Server.Version}}'; lscpu | grep -E 'Model name|^CPU\(s\)'; free -h | sed -n 2p; } | tee machine.txt
           sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
       - run: |
-          for scenario in ${{ matrix.scenario }}; do
-            bench/run.sh $scenario
-            export SKIP_BUILD=1
-          done
-          cp machine.txt "bench/results/machine-$(echo '${{ matrix.scenario }}' | tr ' ' '-').txt"
+          mkdir -p bench/results && rm -f bench/results/* && cp machine.txt bench/results/
+          bench/run.sh all
       - if: always()
         run: cat bench/results/summary.md >> "$GITHUB_STEP_SUMMARY"
       - if: always()
-        run: echo "name=results-$(echo '${{ matrix.scenario }}' | tr ' ' '-')" >> "$GITHUB_OUTPUT"
-        id: name
-      - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.name.outputs.name }}
+          name: results
           path: bench/results
