@@ -1,0 +1,120 @@
+/// `.env` files, read the way dotenv 16 reads them: `KEY=value`, `KEY: value`, `export`, quotes
+/// that may span lines, `#` comments, and `\n` and `\r` inside double quotes.
+namespace noray.config
+
+@derive(Copy)
+priv struct Range {
+    from: u64
+    to: u64
+}
+
+/// One assignment: where its key and raw value lie, and where the next one may start.
+@derive(Copy)
+priv struct Assignment {
+    key: Range
+    value: Range
+    end: u64
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= '\t' && c <= '\r') }
+
+priv fn is_key(c: u8) -> bool { is_letter(c) || is_digit(c) || c == '_' || c == '.' || c == '-' }
+
+priv fn skip_space(s: [u8], from: u64) -> u64 {
+    let at = from
+    while at < s.len() && is_space(s[at]) { at += 1 }
+    at
+}
+
+/// The end of the line, if only spaces and a comment lie between `from` and it.
+priv fn line_end(s: [u8], from: u64) -> Option<u64> {
+    let at = skip_space(s, from)
+    if at < s.len() && s[at] == '#' {
+        while at < s.len() && s[at] != '\n' { at += 1 }
+        return .Some(at)
+    }
+    // Blank lines after the value were skipped too: the next key starts a line of its own.
+    if at == s.len() { return .Some(at) }
+    let back = at
+    while back > from {
+        back -= 1
+        if s[back] == '\n' { return .Some(back) }
+    }
+    .None
+}
+
+/// The quoted value that starts at `from`, if it closes and nothing but a comment follows.
+priv fn quoted(s: [u8], from: u64) -> Option<Assignment> {
+    let quote = s[from]
+    if quote != '\'' && quote != '"' && quote != '`' { return .None }
+    // A backslash hides a quote, unless no later quote ends the line properly.
+    let hidden: Vec<u64> = []
+    let at = from + 1
+    while at < s.len() && s[at] != quote {
+        if s[at] == '\\' && at + 1 < s.len() && s[at + 1] == quote {
+            hidden.push(at + 1)
+            at += 1
+        }
+        at += 1
+    }
+    if at < s.len() { hidden.push(at) }
+    while (try hidden.pop()).ok() is .Some(close) {
+        if line_end(s, close + 1) is .Some(end) {
+            return .Some(Assignment { key: Range { from: 0, to: 0 }, value: Range { from, to: close + 1 }, end })
+        }
+    }
+    .None
+}
+
+/// The assignment on the line that starts at `from`, if it is one.
+priv fn assignment(s: [u8], from: u64) -> Option<Assignment> {
+    let at = skip_space(s, from)
+    if s[at..].starts_with(b"export") && at + 6 < s.len() && is_space(s[at + 6]) {
+        at = skip_space(s, at + 6)
+    }
+    let start = at
+    while at < s.len() && is_key(s[at]) { at += 1 }
+    if at == start { return .None }
+    let key = Range { from: start, to: at }
+    let sep = skip_space(s, at)
+    if sep < s.len() && s[sep] == '=' {
+        at = sep + 1
+    } else if at + 1 < s.len() && s[at] == ':' && is_space(s[at + 1]) {
+        at += 2
+    } else {
+        return .None
+    }
+    let value = skip_space(s, at)
+    if value < s.len() {
+        if quoted(s, value) is .Some(q) { return .Some(Assignment { key, value: q.value, end: q.end }) }
+    }
+    let stop = at
+    while stop < s.len() && s[stop] != '#' && s[stop] != '\n' { stop += 1 }
+    let end = stop
+    while end < s.len() && s[end] != '\n' { end += 1 }
+    .Some(Assignment { key, value: Range { from: at, to: stop }, end })
+}
+
+/// The variables in the text of a `.env` file; the last one wins when a key repeats.
+pub fn parse_dotenv(src: str) -> Map<str, str> {
+    let text = src.replace("\r\n", "\n").replace("\r", "\n")
+    let s: [u8] = text
+    let out: Map<str, str> = Map.new()
+    let at: u64 = 0
+    while at < s.len() {
+        if assignment(s, at) is .Some(a) {
+            let raw: view str = text[a.value.from..a.value.to]
+            let value = raw.trim()
+            let b: [u8] = value
+            let quote: u8 = if b.len() > 0 { b[0] } else { 0 }
+            let wrapped = b.len() >= 2 && (quote == '\'' || quote == '"' || quote == '`') && b[b.len() - 1] == quote
+            let inner = if wrapped { value[1..value.len() - 1].clone() } else { value.clone() }
+            let done = if quote == '"' { inner.replace("\\n", "\n").replace("\\r", "\r") } else { inner }
+            out.insert(text[a.key.from..a.key.to].clone(), move done)
+            at = a.end
+        }
+        while at < s.len() && s[at] != '\n' { at += 1 }
+        at += 1
+    }
+    out
+}

@@ -1,0 +1,70 @@
+/// Ported from noray-go's `config_test.go` and the settings part of `parsers_test.go`.
+namespace noray.config
+
+test "TestWaitForPeer" {
+    assert !from_vars(Map.new())?.udp_relay.wait_for_peer
+    let vars: Map<str, str> = Map.new()
+    vars.insert("NORAY_UDP_RELAY_WAIT_FOR_PEER", "true")
+    assert from_vars(vars)?.udp_relay.wait_for_peer
+}
+
+test "TestFromEnvDefaults" {
+    let c = from_vars(Map.new())?
+    let u = c.udp_relay
+    assert c.oid.length == 21 && c.pid.length == 128 && c.oid.charset == URL_ALPHABET
+    assert !c.words_oid.enabled && c.words_oid.length == 3
+    assert c.socket.port == 8890 && c.http.port == 8891 && u.registrar_port == 8809
+    assert c.socket.host == "0.0.0.0"
+    assert u.ports.len() == 2049 && u.ports[0] == 49152 && u.ports[2048] == 51200
+    assert u.timeout == 30.0 && u.cleanup_interval == 30.0
+    assert u.traffic_interval == 0.1 && u.max_lifetime_duration == 14400.0
+    assert u.max_individual_traffic == 131072.0
+    assert u.max_global_traffic == 1073741824.0
+    assert u.max_lifetime_traffic == 4294967296.0
+    assert c.loglevel == "info"
+}
+
+test "TestFromEnvInvalid" {
+    let unit: Map<str, str> = Map.new()
+    unit.insert("NORAY_UDP_RELAY_TIMEOUT", "5min")
+    assert (try from_vars(unit)).is_err()
+    let none: Map<str, str> = Map.new()
+    none.insert("NORAY_UDP_RELAY_PORTS", "nope")
+    assert (try from_vars(none)).is_err()
+    let odd: Map<str, str> = Map.new()
+    odd.insert("NORAY_LOGLEVEL", "loud")
+    odd.insert("NORAY_ENABLE_WORDS_OID", "true")
+    let c = from_vars(odd)?
+    assert c.loglevel == "info" && c.words_oid.enabled
+}
+
+test "TestParseDotenv" {
+    let vars = parse_dotenv("# comment\nNORAY_OID_LENGTH=21 \nexport A='x # y'\nB=\"l1\\nl2\"\nC=val # trailing\nD=\r\nE: colon\n")
+    assert vars.len() == 6
+    assert vars.get_str("NORAY_OID_LENGTH")? == "21"
+    assert vars.get_str("A")? == "x # y"
+    assert vars.get_str("B")? == "l1\nl2"
+    assert vars.get_str("C")? == "val"
+    assert vars.get_str("D")? == ""
+    assert vars.get_str("E")? == "colon"
+}
+
+test "dotenv: quotes span lines and unclosed ones are plain text" {
+    let vars = parse_dotenv("A='one\ntwo'\nB='open\nC=\"say \\\"hi\\\"\" # note\nnot a line\n\nD = `x`")
+    assert vars.get_str("A")? == "one\ntwo"
+    assert vars.get_str("B")? == "'open"
+    assert vars.get_str("C")? == "say \\\"hi\\\""
+    assert vars.get_str("D")? == "x"
+    assert vars.len() == 4
+}
+
+test "the process's variables win over .env" {
+    let env = std.sys.EnvMap.from([("NORAY_SOCKET_PORT", "2"), ("HOME", "/root")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        std.sys.write_text(".env", "NORAY_SOCKET_PORT=1\nNORAY_HTTP_PORT=3\n")?
+        let vars = load_vars()
+        assert vars.get_str("NORAY_SOCKET_PORT")? == "2"
+        assert vars.get_str("NORAY_HTTP_PORT")? == "3"
+        assert !vars.contains("HOME")
+    }
+}

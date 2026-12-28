@@ -1,0 +1,135 @@
+/// Noray's settings: the same variables, parsers and defaults as the original `src/config.mjs`.
+namespace noray.config
+
+/// nanoid's default alphabet, the default for both kinds of id.
+pub const URL_ALPHABET: str = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict"
+
+pub const LOG_LEVELS: [str; 7] = ["silent", "trace", "debug", "info", "warn", "error", "fatal"]
+
+@derive(std.Json)
+pub struct Ids {
+    pub length: i64
+    pub charset: str
+}
+
+@derive(std.Json)
+pub struct Words {
+    pub enabled: bool
+    pub length: i64
+}
+
+@derive(std.Json)
+pub struct Listen {
+    pub host: str
+    pub port: u16
+}
+
+/// Durations are in seconds and sizes in bytes, as numbers with a fraction, like the JavaScript
+/// numbers they replace.
+@derive(std.Json)
+pub struct Relays {
+    pub ports: Vec<u32>
+    pub timeout: f64
+    @std.Json(rename: "cleanupInterval") pub cleanup_interval: f64
+    @std.Json(rename: "registrarPort") pub registrar_port: u16
+    @std.Json(rename: "maxIndividualTraffic") pub max_individual_traffic: f64
+    @std.Json(rename: "maxGlobalTraffic") pub max_global_traffic: f64
+    @std.Json(rename: "trafficInterval") pub traffic_interval: f64
+    @std.Json(rename: "maxLifetimeDuration") pub max_lifetime_duration: f64
+    @std.Json(rename: "maxLifetimeTraffic") pub max_lifetime_traffic: f64
+    @std.Json(rename: "waitForPeer") pub wait_for_peer: bool
+}
+
+@derive(std.Json)
+pub struct Config {
+    pub oid: Ids
+    pub words_oid: Words
+    pub pid: Ids
+    pub socket: Listen
+    pub http: Listen
+    @std.Json(rename: "udpRelay") pub udp_relay: Relays
+    pub loglevel: str
+}
+
+priv fn text_or(vars: Map<str, str>, key: str, fallback: str) -> str {
+    vars.get_str(key) ?? fallback.clone()
+}
+
+priv fn integer_or(vars: Map<str, str>, key: str, fallback: i64) -> i64 {
+    integer(vars.get_cloned(key)) ?? fallback
+}
+
+priv fn port_or(vars: Map<str, str>, key: str, fallback: i64) -> u16 fails { Invalid } {
+    let n = integer_or(vars, key, fallback)
+    if n < 0 || n > 65535 { fail Invalid { why: "$key: $n is not a port" } }
+    n.to_u16()
+}
+
+priv fn duration_or(vars: Map<str, str>, key: str, fallback: str) -> f64 fails { Invalid } {
+    duration(text_or(vars, key, fallback)) catch { Invalid { why } => fail Invalid { why: "$key: $why" } }
+}
+
+priv fn size_or(vars: Map<str, str>, key: str, fallback: str) -> f64 fails { Invalid } {
+    byte_size(text_or(vars, key, fallback)) catch { Invalid { why } => fail Invalid { why: "$key: $why" } }
+}
+
+/// `NORAY_LOGLEVEL` if it names a level, else `info`.
+pub fn log_level(vars: Map<str, str>) -> str {
+    enumerated(vars.get_cloned("NORAY_LOGLEVEL"), LOG_LEVELS) ?? "info"
+}
+
+/// The settings `vars` describe. Fails on a size or duration that doesn't parse, and when no relay
+/// port is left.
+pub fn from_vars(vars: Map<str, str>) -> Config fails { Invalid } {
+    let relay_ports = ports(text_or(vars, "NORAY_UDP_RELAY_PORTS", "49152-51200"))
+    if relay_ports.is_empty() { fail Invalid { why: "NORAY_UDP_RELAY_PORTS: no valid ports" } }
+    let registrar = number(vars.get_cloned("NORAY_UDP_REGISTRAR_PORT")) ?? 8809.0
+    if !(registrar >= 0.0 && registrar < 65536.0) {
+        fail Invalid { why: "NORAY_UDP_REGISTRAR_PORT: ${js_number(registrar)} is not a port" }
+    }
+    Config {
+        oid: Ids {
+            length: integer_or(vars, "NORAY_OID_LENGTH", 21),
+            charset: text_or(vars, "NORAY_OID_CHARSET", URL_ALPHABET),
+        },
+        words_oid: Words {
+            enabled: boolean(vars.get_cloned("NORAY_ENABLE_WORDS_OID")) ?? false,
+            length: integer_or(vars, "NORAY_WORDS_OID_LENGTH", 3),
+        },
+        pid: Ids {
+            length: integer_or(vars, "NORAY_PID_LENGTH", 128),
+            charset: text_or(vars, "NORAY_PID_CHARSET", URL_ALPHABET),
+        },
+        socket: Listen {
+            host: text_or(vars, "NORAY_SOCKET_HOST", "0.0.0.0"),
+            port: port_or(vars, "NORAY_SOCKET_PORT", 8890)?,
+        },
+        http: Listen {
+            host: text_or(vars, "NORAY_HTTP_HOST", "0.0.0.0"),
+            port: port_or(vars, "NORAY_HTTP_PORT", 8891)?,
+        },
+        udp_relay: Relays {
+            ports: move relay_ports,
+            timeout: duration_or(vars, "NORAY_UDP_RELAY_TIMEOUT", "30s")?,
+            cleanup_interval: duration_or(vars, "NORAY_UDP_RELAY_CLEANUP_INTERVAL", "30s")?,
+            registrar_port: registrar.to_u16(),
+            max_individual_traffic: size_or(vars, "NORAY_UDP_RELAY_MAX_INDIVIDUAL_TRAFFIC", "128kb")?,
+            max_global_traffic: size_or(vars, "NORAY_UDP_RELAY_MAX_GLOBAL_TRAFFIC", "1gb")?,
+            traffic_interval: duration_or(vars, "NORAY_UDP_RELAY_TRAFFIC_INTERVAL", "100ms")?,
+            max_lifetime_duration: duration_or(vars, "NORAY_UDP_RELAY_MAX_LIFETIME_DURATION", "4hr")?,
+            max_lifetime_traffic: size_or(vars, "NORAY_UDP_RELAY_MAX_LIFETIME_TRAFFIC", "4gb")?,
+            wait_for_peer: boolean(vars.get_cloned("NORAY_UDP_RELAY_WAIT_FOR_PEER")) ?? false,
+        },
+        loglevel: log_level(vars),
+    }
+}
+
+/// The `NORAY_*` variables: the ones in `.env` in the working directory, then the process's own,
+/// which win. A missing `.env` is fine.
+pub fn load_vars() -> Map<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let vars = parse_dotenv(std.sys.Fs.read_text(".env") ?? "")
+    for (key, value) in move std.sys.Env.vars() {
+        if key.starts_with("NORAY_") { vars.insert(move key, move value) }
+    }
+    vars
+}
