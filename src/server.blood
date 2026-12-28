@@ -41,9 +41,6 @@ priv fn no_visitor() -> Visitor { Visitor { inbox: std.bytes.Bytes.new(), pendin
 /// Output kept for a client that isn't reading, before it is dropped.
 const MAX_PENDING: u64 = 65536
 
-/// The most datagrams one busy relay port gets in a turn, so that it can't starve the others.
-const BURST: u64 = 8
-
 /// How long to stop accepting when the process has no descriptors left.
 const ACCEPT_PAUSE: i64 = 100_000_000
 
@@ -105,8 +102,6 @@ pub struct Server {
     priv started: f64
     /// Set when a signal is waiting.
     pub signalled: bool = false
-    /// Turns so far.
-    priv turns: u64 = 0
 }
 
 pub struct Failed {
@@ -286,7 +281,6 @@ pub fn Server.turn(mut s: Server, most: i64)
             0
         }
     }
-    s.turns += 1
     for i in 0..count {
         let e = events[i]
         let n = e.token.raw & (1 << KIND) - 1
@@ -352,18 +346,12 @@ pub fn Server.flush_log(mut s: Server) needs { std.os.Libc } {
     s.log.out.clear()
 }
 
-/// Relays what waits on a relay port. One datagram, and if there are more, the queue says so again.
-/// A port that also had one the turn before is falling behind: it gets up to `BURST`, which saves
-/// going through the queue for each.
+/// Relays the datagram that waits on a relay port. If there are more, the queue says so again.
 priv fn Server.relay_ready(mut s: Server, socket: u64) needs { std.sys.Clock, noray.sockets.Sys } {
     let at = s.relays.pool.sockets[socket]
-    s.relays.pool.sockets[socket].turn = s.turns
-    let most = if at.turn + 1 == s.turns { BURST } else { 1 }
-    for _ in 0..most {
-        let .Some(d) = noray.sockets.receive(at.fd, mut s.buf) else { return }
-        if !at.listening { continue }
-        let _ = s.relays.relay(mut s.metrics, mut s.log, s.buf[..d.len], d.from, .Some(socket.to_u32()))
-    }
+    let .Some(d) = noray.sockets.receive(at.fd, mut s.buf) else { return }
+    if !at.listening { return }
+    let _ = s.relays.relay(mut s.metrics, mut s.log, s.buf[..d.len], d.from, .Some(socket.to_u32()))
 }
 
 priv fn Server.registrar_ready(mut s: Server) needs { std.sys.Clock, noray.sockets.Sys } {
